@@ -1,0 +1,771 @@
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart' hide Thumb;
+
+import '../data/catalog_helpers.dart';
+import '../services/community_repository.dart';
+import '../data/market_data.dart';
+import '../services/market_repository.dart';
+import '../services/profile_repository.dart';
+import '../widgets/compose_post_sheet.dart';
+import '../widgets/ui_kit.dart';
+
+class _Post {
+  const _Post({
+    required this.id,
+    required this.name,
+    required this.time,
+    required this.message,
+    required this.kind,
+    required this.categoryId,
+    this.productId,
+    this.mall,
+    this.price,
+    this.discountText,
+    required this.likes,
+    required this.comments,
+    this.mine = false,
+    this.liked = false,
+    this.followed = false,
+  });
+
+  final String id;
+  final String name;
+  final String time;
+  final String message;
+  final String kind; // 'deal' or 'discussion'
+  final String categoryId;
+  final String? productId;
+  final String? mall;
+  final double? price;
+  final String? discountText;
+  final int likes;
+  final int comments;
+  final bool mine;
+  final bool liked;
+  final bool followed;
+}
+
+class CommunityScreen extends StatefulWidget {
+  const CommunityScreen({super.key});
+
+  @override
+  State<CommunityScreen> createState() => _CommunityScreenState();
+}
+
+class _CommunityScreenState extends State<CommunityScreen> {
+  static const _tabs = ['Deals', 'Discussions', 'Following'];
+
+  // Sample posts from other people (there is no server yet).
+  static const _seed = <_Post>[
+    _Post(
+      id: 'emma-headphones',
+      name: 'Emma R.',
+      time: '2h ago',
+      kind: 'deal',
+      categoryId: 'electronics',
+      message: "Found this at Walmart — 25% off! Great deal if you're looking for headphones.",
+      productId: 'sony-xm5',
+      mall: 'Walmart',
+      price: 349.99,
+      discountText: '−25%',
+      likes: 142,
+      comments: 28,
+      liked: true,
+      followed: true,
+    ),
+    _Post(
+      id: 'james-milk',
+      name: 'James T.',
+      time: '5h ago',
+      kind: 'deal',
+      categoryId: 'groceries',
+      message: 'Milk 1L is \$1.89 at Target this week.',
+      productId: 'milk-1l',
+      mall: 'Target',
+      price: 1.89,
+      likes: 56,
+      comments: 12,
+      followed: true,
+    ),
+    _Post(
+      id: 'sara-shoes',
+      name: 'Sara K.',
+      time: '1d ago',
+      kind: 'deal',
+      categoryId: 'fashion',
+      message: 'Air Max 90 at Walmart is the cheapest I found.',
+      productId: 'nike-air-max-90',
+      mall: 'Walmart',
+      price: 125.00,
+      likes: 31,
+      comments: 4,
+    ),
+    _Post(
+      id: 'emma-discussion',
+      name: 'Emma R.',
+      time: '1h ago',
+      kind: 'discussion',
+      categoryId: 'electronics',
+      message: 'Has anyone found a good deal on headphones lately? I am comparing a few options.',
+      likes: 18,
+      comments: 9,
+      followed: true,
+    ),
+    _Post(
+      id: 'james-discussion',
+      name: 'James T.',
+      time: '3h ago',
+      kind: 'discussion',
+      categoryId: 'groceries',
+      message:
+          'Which grocery store has the best prices for everyday essentials?',
+      likes: 11,
+      comments: 6,
+      followed: true,
+    ),
+    _Post(
+      id: 'omar-discussion',
+      name: 'Omar H.',
+      time: '2d ago',
+      kind: 'discussion',
+      categoryId: 'more',
+      message: 'Is the 5L air fryer worth it for a family of four?',
+      likes: 7,
+      comments: 3,
+    ),
+  ];
+
+  final _repo = PostRepository.instance;
+  int _tab = 0;
+  String _category = 'all';
+  final Set<String> _liked = {'emma-headphones'};
+  final Set<String> _saved = {};
+  final Set<String> _following = {};
+
+  @override
+  void initState() {
+    super.initState();
+    ProfileRepository.instance.load();
+    _repo.load();
+    MarketRepository.instance.load();
+    _loadFollowing();
+  }
+
+  Future<void> _loadFollowing() async {
+    try {
+      final names = await CommunityRepository.instance.loadFollowing();
+      if (!mounted) return;
+      setState(() {
+        _following
+          ..clear()
+          ..addAll(names);
+      });
+    } catch (e) {
+      debugPrint('Could not load follows: $e');
+    }
+  }
+
+  Future<void> _toggleFollow(String name) async {
+    final follow = !_following.contains(name);
+    setState(() {
+      if (follow) {
+        _following.add(name);
+      } else {
+        _following.remove(name);
+      }
+    });
+    try {
+      await CommunityRepository.instance.setFollowing(name, follow);
+    } catch (e) {
+      debugPrint('Saving follow failed: $e');
+    }
+  }
+
+  _Post _fromUser(UserPost p) => _Post(
+    id: p.id,
+    name: 'You',
+    time: timeAgo(p.createdAt),
+    message: p.message,
+    kind: p.kind,
+    categoryId: p.categoryId,
+    productId: p.productId,
+    mall: p.mall,
+    price: p.price,
+    likes: p.likes,
+    comments: 0,
+    mine: true,
+    liked: p.liked,
+    followed: true,
+  );
+
+  List<_Post> get _visible {
+    Iterable<_Post> list = [
+      for (final p in _repo.posts) _fromUser(p),
+      ..._seed,
+    ];
+    if (_tab == 0) {
+      list = list.where((p) => p.kind == 'deal');
+    } else if (_tab == 1) {
+      list = list.where((p) => p.kind == 'discussion');
+    } else {
+      list = list.where((p) => !p.mine && _following.contains(p.name));
+    }
+    if (_category != 'all') list = list.where((p) => p.categoryId == _category);
+    return list.toList();
+  }
+
+  Future<void> _compose() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final posted = await showComposePostSheet(context);
+    if (!posted || !mounted) return;
+    final kind = _repo.posts.isEmpty ? 'discussion' : _repo.posts.first.kind;
+    setState(() {
+      _category = 'all';
+      _tab = kind == 'deal' ? 0 : 1;
+    });
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          'Posted. You can find it in ${kind == 'deal' ? 'Deals' : 'Discussions'}.',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ScreenFrame(
+      title: 'Community',
+      fab: FloatingActionButton(
+        onPressed: _compose,
+        backgroundColor: kGreen,
+        foregroundColor: Colors.white,
+        child: const Icon(Icons.add, size: 31),
+      ),
+      bottomBar: BottomNavigationBar(
+        currentIndex: 2,
+        onTap: _onNavigationTap,
+        type: BottomNavigationBarType.fixed,
+        backgroundColor: Colors.white,
+        elevation: 12,
+        selectedItemColor: kGreen,
+        unselectedItemColor: const Color(0xFF2B2B2B),
+        selectedFontSize: 12,
+        unselectedFontSize: 12,
+        selectedLabelStyle: const TextStyle(fontWeight: FontWeight.w700),
+        items: const [
+          BottomNavigationBarItem(
+            icon: Icon(Icons.home_outlined),
+            label: 'Home',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.signal_cellular_alt_rounded),
+            label: 'My Prices',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.people_outline),
+            activeIcon: Icon(Icons.people),
+            label: 'Community',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.person_outline),
+            label: 'Profile',
+          ),
+        ],
+      ),
+      child: ListenableBuilder(
+        listenable: Listenable.merge([_repo, MarketRepository.instance]),
+        builder: (context, _) {
+          final posts = _visible;
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F1F1),
+                    borderRadius: BorderRadius.circular(26),
+                  ),
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < _tabs.length; i++)
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: () => setState(() => _tab = i),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 180),
+                              height: 38,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(24),
+                                gradient: _tab == i
+                                    ? const LinearGradient(
+                                        begin: Alignment.topCenter,
+                                        end: Alignment.bottomCenter,
+                                        colors: [
+                                          Color(0xFF27A85F),
+                                          Color(0xFF078248),
+                                        ],
+                                      )
+                                    : null,
+                              ),
+                              child: Text(
+                                _tabs[i],
+                                style: TextStyle(
+                                  color: _tab == i ? Colors.white : kInk,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              SizedBox(
+                height: 42,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  children: [
+                    for (final entry in [
+                      ('all', 'All'),
+                      for (final c in Cats.top) (c.id, c.name),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(entry.$2),
+                          selected: _category == entry.$1,
+                          onSelected: (_) =>
+                              setState(() => _category = entry.$1),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: posts.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(32),
+                          child: Text(
+                            'No posts here yet. Tap + to write the first one.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: kMuted),
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 88),
+                        itemCount: posts.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 10),
+                        itemBuilder: (_, i) => _card(posts[i]),
+                      ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  void _onNavigationTap(int index) {
+    if (index == 0) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    } else if (index == 1) {
+      Navigator.of(context).pushReplacementNamed('/my-prices');
+    } else if (index == 3) {
+      Navigator.of(context).pushReplacementNamed('/profile');
+    }
+  }
+
+  Widget _avatar(_Post post) {
+    if (post.mine) {
+      return ValueListenableBuilder<ProfileData>(
+        valueListenable: ProfileRepository.instance.profile,
+        builder: (context, profile, _) => _avatarImage(
+          post,
+          asset: 'assets/images/profile.png',
+          profile: profile,
+        ),
+      );
+    }
+
+    final asset = switch (post.name) {
+      'Emma R.' => 'assets/images/emma.png',
+      'James T.' => 'assets/images/james.png',
+      _ => 'assets/images/profile.png',
+    };
+    return _avatarImage(post, asset: asset);
+  }
+
+  Widget _avatarImage(
+    _Post post, {
+    required String asset,
+    ProfileData? profile,
+  }) {
+    final color = post.mine ? kGreen : const Color(0xFFE7ECEF);
+    final initial = profile?.initial ?? post.name[0].toUpperCase();
+    final key = ValueKey('community-avatar-${post.id}');
+    final photo = profile?.photo;
+    final image = photo == null
+        ? Image.asset(
+            asset,
+            key: key,
+            width: 32,
+            height: 32,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => _avatarFallback(initial, color),
+          )
+        : Image.memory(
+            photo,
+            key: key,
+            width: 32,
+            height: 32,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => _avatarFallback(initial, color),
+          );
+    return CircleAvatar(
+      radius: 16,
+      backgroundColor: color,
+      child: ClipOval(child: image),
+    );
+  }
+
+  Widget _avatarFallback(String initial, Color color) => Center(
+    child: Text(
+      initial,
+      style: TextStyle(color: color == kGreen ? Colors.white : kGreen),
+    ),
+  );
+
+  Widget _card(_Post p) {
+    final liked = p.mine ? p.liked : _liked.contains(p.id);
+    final likes = p.mine
+        ? p.likes
+        : p.likes + (liked == p.liked ? 0 : (liked ? 1 : -1));
+    final saved = _saved.contains(p.id);
+    final cat = Cats.byId(p.categoryId);
+
+    return SoftCard(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              _avatar(p),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            p.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: kInk,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        if (cat != null) ...[
+                          const SizedBox(width: 8),
+                          Pill(cat.name, bg: cat.bg, fg: cat.fg),
+                        ],
+                      ],
+                    ),
+                    Wrap(
+                      spacing: 10,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          p.time,
+                          style: const TextStyle(color: kMuted, fontSize: 11),
+                        ),
+                        if (!p.mine)
+                          InkWell(
+                            onTap: () => _toggleFollow(p.name),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Text(
+                                _following.contains(p.name)
+                                    ? 'Following'
+                                    : 'Follow',
+                                style: const TextStyle(
+                                  color: kGreen,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                onPressed: () => _showOptions(p),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.more_horiz, color: kInk, size: 22),
+              ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            p.message,
+            style: const TextStyle(
+              color: Colors.black,
+              fontSize: 14,
+              height: 1.25,
+            ),
+          ),
+          if (p.productId != null && kProductById[p.productId] != null) ...[
+            const SizedBox(height: 9),
+            _productBlock(p, kProductById[p.productId]!),
+          ],
+          const SizedBox(height: 5),
+          Row(
+            children: [
+              _action(
+                liked ? Icons.favorite : Icons.favorite_border,
+                liked ? const Color(0xFFFF4656) : kInk,
+                '$likes',
+                () {
+                  if (p.mine) {
+                    _repo.toggleLike(
+                      _repo.posts.firstWhere((u) => u.id == p.id),
+                    );
+                  } else {
+                    setState(
+                      () => liked ? _liked.remove(p.id) : _liked.add(p.id),
+                    );
+                  }
+                },
+              ),
+              const SizedBox(width: 18),
+              _action(
+                Icons.chat_bubble_outline,
+                const Color(0xFF526477),
+                '${p.comments}',
+                () => _showComments(p),
+              ),
+              const Spacer(),
+              IconButton(
+                onPressed: () => setState(
+                  () => saved ? _saved.remove(p.id) : _saved.add(p.id),
+                ),
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  saved ? Icons.bookmark : Icons.bookmark_border,
+                  color: kInk,
+                  size: 21,
+                ),
+              ),
+              IconButton(
+                onPressed: () async {
+                  final messenger = ScaffoldMessenger.of(context);
+                  await Clipboard.setData(ClipboardData(text: p.message));
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('Post text copied')),
+                  );
+                },
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(
+                  Icons.ios_share_rounded,
+                  color: kInk,
+                  size: 20,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _productBlock(_Post p, CatalogProduct product) {
+    final cmp = MarketRepository.instance.compare(product);
+    var discount = p.discountText;
+    final worst = cmp.worst?.price;
+    if (discount == null &&
+        p.price != null &&
+        worst != null &&
+        p.price! < worst) {
+      discount = '−${((worst - p.price!) / worst * 100).toStringAsFixed(0)}%';
+    }
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF6F7F7),
+        borderRadius: BorderRadius.circular(15),
+      ),
+      child: Row(
+        children: [
+          Thumb(
+            image: product.image,
+            icon: product.icon,
+            size: 58,
+            tint: product.category?.fg ?? kGreen,
+            emoji: emojiForProduct(product),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  product.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: kInk,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Row(
+                  children: [
+                    if (p.price != null)
+                      Flexible(
+                        child: Text(
+                          money(p.price!),
+                          style: const TextStyle(
+                            color: Colors.black,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    if (discount != null) ...[
+                      const SizedBox(width: 7),
+                      Pill(discount),
+                    ],
+                  ],
+                ),
+                if (p.mall != null)
+                  Row(
+                    children: [
+                      MallLogo(p.mall!, size: 16),
+                      const SizedBox(width: 4),
+                      Text(
+                        p.mall!,
+                        style: const TextStyle(
+                          color: Color(0xFF526477),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _action(IconData icon, Color color, String label, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: color, size: 19),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: const TextStyle(
+                color: Color(0xFF26323A),
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showOptions(_Post p) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListTile(
+          leading: Icon(p.mine ? Icons.delete_outline : Icons.flag_outlined),
+          title: Text(p.mine ? 'Delete post' : 'Report post'),
+          onTap: () {
+            Navigator.pop(ctx);
+            if (p.mine) {
+              _repo.delete(p.id);
+            } else {
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('Post reported')));
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  void _showComments(_Post p) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            20,
+            20,
+            20 + MediaQuery.viewInsetsOf(ctx).bottom,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Comments (${p.comments})',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Comments need a server, so they are not saved yet.',
+                style: TextStyle(color: kMuted),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                decoration: InputDecoration(
+                  hintText: 'Write a comment...',
+                  suffixIcon: IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.send_rounded, color: kGreen),
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
