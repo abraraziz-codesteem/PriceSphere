@@ -33,6 +33,8 @@ class ProfileRepository {
   static const _nameKey = 'profile_name_v1';
   static const _photoKey = 'profile_photo_v1';
 
+  bool _hasCloudName = false;
+
   final ValueNotifier<ProfileData> profile = ValueNotifier<ProfileData>(
     const ProfileData(name: defaultName),
   );
@@ -44,7 +46,11 @@ class ProfileRepository {
       final name = prefs.getString(_nameKey);
       final photo64 = prefs.getString(_photoKey);
       profile.value = ProfileData(
-        name: (name == null || name.trim().isEmpty) ? defaultName : name,
+        name: _hasCloudName
+            ? profile.value.name
+            : (name == null || name.trim().isEmpty)
+            ? defaultName
+            : name,
         photo: photo64 == null ? null : base64Decode(photo64),
       );
     } catch (e) {
@@ -62,5 +68,12 @@ class ProfileRepository {
       await prefs.setString(_photoKey, base64Encode(photo));
     }
     profile.value = ProfileData(name: clean, photo: photo);
+  }
+
+  void setNameFromCloud(String name) {
+    _hasCloudName = true;
+    final current = profile.value;
+    if (current.name == name) return;
+    profile.value = ProfileData(name: name, photo: current.photo);
   }
 }

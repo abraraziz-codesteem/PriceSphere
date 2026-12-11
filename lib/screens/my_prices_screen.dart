@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../data/market_data.dart';
 import '../services/price_repository.dart';
+import '../services/market_repository.dart';
 import '../widgets/ui_kit.dart' show ItemAvatar;
 import 'add_price_screen.dart';
 import 'compare_prices_screen.dart';
@@ -14,14 +18,14 @@ class TrackedItem {
   final String image; // asset path
   final double last; // last price paid
   final double change; // percent change, negative = price dropped
-  final Map<int, double> history; // yearly prices, keyed by year
+  final List<PriceHistoryPoint> history;
 
   const TrackedItem({
     required this.name,
     required this.image,
     required this.last,
     required this.change,
-    this.history = const {},
+    this.history = const [],
   });
 
   String get lastLabel => 'Last: \$${last.toStringAsFixed(2)}';
@@ -36,27 +40,26 @@ const List<TrackedItem> kDefaultTrackedItems = [
   TrackedItem(
     name: 'Milk 1L',
     image: 'assets/images/milk.png',
-    last: 1.95,
-    change: 8.3,
-    history: {2021: 1.20, 2022: 1.42, 2023: 1.61, 2024: 1.76, 2025: 1.95},
+    last: 0,
+    change: 0,
   ),
   TrackedItem(
     name: 'Eggs (12)',
     image: 'assets/images/eggs.png',
-    last: 3.49,
-    change: 12.9,
+    last: 0,
+    change: 0,
   ),
   TrackedItem(
     name: 'Rice 5kg',
     image: 'assets/images/rice.png',
-    last: 6.99,
-    change: 5.1,
+    last: 0,
+    change: 0,
   ),
   TrackedItem(
     name: 'Headphones',
     image: 'assets/images/headphones.png',
-    last: 349.99,
-    change: -12.0,
+    last: 0,
+    change: 0,
   ),
 ];
 
@@ -72,77 +75,128 @@ class MyPricesScreen extends StatefulWidget {
   State<MyPricesScreen> createState() => _MyPricesScreenState();
 }
 
+class _RecordedPrice {
+  const _RecordedPrice(this.date, this.price);
+
+  final DateTime date;
+  final double price;
+}
+
 class _MyPricesScreenState extends State<MyPricesScreen> {
   static const _bg = Color(0xFFFCFCFA);
   static const _ink = Color(0xFF14211B);
   static const _green = Color(0xFF1E7F4F);
 
   /// The starting items updated with every price the user saved.
-  late List<TrackedItem> _items;
+  List<TrackedItem> _items = const [];
+  int _reloadGeneration = 0;
 
   @override
   void initState() {
     super.initState();
-    _items = widget.items;
-    _reload();
+    PriceRepository.instance.addListener(_onPricesChanged);
+    MarketRepository.instance.addListener(_onPricesChanged);
+    _reload(refreshMarketPrices: true);
   }
 
-  /// Loads saved prices (from this phone and, if connected, Google Drive)
-  /// and updates each item's last price, % change and price history.
-  Future<void> _reload() async {
+  @override
+  void dispose() {
+    PriceRepository.instance.removeListener(_onPricesChanged);
+    MarketRepository.instance.removeListener(_onPricesChanged);
+    super.dispose();
+  }
+
+  void _onPricesChanged() {
+    unawaited(_reload());
+  }
+
+  /// Loads cached prices and items, then refreshes when Firestore syncs.
+  Future<void> _reload({bool refreshMarketPrices = false}) async {
+    final generation = ++_reloadGeneration;
+    if (refreshMarketPrices) await MarketRepository.instance.load();
     final repo = PriceRepository.instance;
     final entries = await repo.load();
     final custom = await repo.loadItems();
-    if (!mounted) return;
-    setState(() => _items = _applyEntries(entries, custom));
+    if (!mounted || generation != _reloadGeneration) return;
+    setState(
+      () => _items = _applyEntries(
+        entries,
+        custom,
+        MarketRepository.instance.allUserPrices,
+      ),
+    );
   }
 
   List<TrackedItem> _applyEntries(
     List<PriceEntry> entries,
     List<CustomItem> custom,
+    List<UserPrice> catalogPrices,
   ) {
-    final seeds = <TrackedItem>[...widget.items];
-    final customStart = seeds.length;
+    final namesByKey = <String, String>{};
+    final imagesByKey = <String, String>{};
+    void addItem(String name, String image) {
+      final key = name.trim().toLowerCase();
+      if (key.isEmpty) return;
+      namesByKey.putIfAbsent(key, () => name);
+      if (image.isNotEmpty) imagesByKey.putIfAbsent(key, () => image);
+    }
+
+    for (final item in widget.items) {
+      addItem(item.name, item.image);
+    }
     for (final c in custom) {
-      if (seeds.any((s) => s.name.toLowerCase() == c.name.toLowerCase())) {
-        continue;
-      }
-      seeds.add(
-        TrackedItem(name: c.name, image: c.image ?? '', last: 0, change: 0),
-      );
+      addItem(c.name, c.image ?? '');
+    }
+    for (final product in kProducts) {
+      addItem(product.name, product.image ?? '');
+    }
+
+    final pricesByKey = <String, List<_RecordedPrice>>{};
+    for (final entry in entries) {
+      final key = entry.item.trim().toLowerCase();
+      addItem(entry.item, '');
+      pricesByKey
+          .putIfAbsent(key, () => [])
+          .add(_RecordedPrice(entry.date, entry.price));
+    }
+    for (final report in catalogPrices) {
+      final product = kProductById[report.productId];
+      if (product == null) continue;
+      final key = product.name.trim().toLowerCase();
+      addItem(product.name, product.image ?? '');
+      pricesByKey
+          .putIfAbsent(key, () => [])
+          .add(_RecordedPrice(report.date, report.price));
     }
 
     final result = <TrackedItem>[];
-    for (var index = 0; index < seeds.length; index++) {
-      final seed = seeds[index];
-      final mine = entries.where((e) => e.item == seed.name).toList()
-        ..sort((a, b) => a.date.compareTo(b.date));
-
-      if (mine.isEmpty) {
-        // An item you added yourself is hidden until it has a saved price.
-        if (index < customStart) result.add(seed);
-        continue;
-      }
-
-      final latest = mine.last;
-      final before = mine.length > 1 ? mine[mine.length - 2].price : seed.last;
-      final change = before == 0 ? 0.0 : (latest.price - before) / before * 100;
-
-      final history = Map<int, double>.of(seed.history);
-      for (final e in mine) {
-        history[e.date.year] = e.price; // newest entry of a year wins
-      }
+    for (final entry in pricesByKey.entries) {
+      final records = entry.value..sort((a, b) => a.date.compareTo(b.date));
+      if (records.isEmpty) continue;
+      final latest = records.last;
+      final previous = records.length > 1 ? records[records.length - 2] : null;
+      final change = previous == null || previous.price == 0
+          ? 0.0
+          : (latest.price - previous.price) / previous.price * 100;
 
       result.add(
         TrackedItem(
-          name: seed.name,
-          image: seed.image,
+          name: namesByKey[entry.key] ?? entry.key,
+          image: imagesByKey[entry.key] ?? '',
           last: latest.price,
           change: change,
-          history: history,
+          history: [
+            for (final record in records)
+              PriceHistoryPoint(date: record.date, price: record.price),
+          ],
         ),
       );
     }
+    result.sort((a, b) {
+      final aDate = a.history.last.date;
+      final bDate = b.history.last.date;
+      return bDate.compareTo(aDate);
+    });
     return result;
   }
 
@@ -311,6 +365,18 @@ class _MyPricesScreenState extends State<MyPricesScreen> {
 
   // ------------------------------------------------------------------ list
   Widget _list(BuildContext context) {
+    if (_items.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(28),
+          child: Text(
+            'No saved prices yet. Add a price from a product category to start your history.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Color(0xFF6D7478), fontSize: 15),
+          ),
+        ),
+      );
+    }
     return ListView.separated(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
       itemCount: _items.length,
@@ -392,11 +458,13 @@ class _MyPricesScreenState extends State<MyPricesScreen> {
         child: InkWell(
           borderRadius: BorderRadius.circular(30),
           onTap: () async {
-            // Opens Add Price with the first item (Milk 1L) selected.
+            final priceItems = _items.isEmpty ? kDefaultTrackedItems : _items;
             final saved = await Navigator.of(context).push<PriceEntry>(
               MaterialPageRoute(
-                builder: (_) =>
-                    AddPriceScreen(items: _items, initialItem: _items.first),
+                builder: (_) => AddPriceScreen(
+                  items: priceItems,
+                  initialItem: priceItems.first,
+                ),
               ),
             );
             if (saved != null) _reload(); // show the new price + trend

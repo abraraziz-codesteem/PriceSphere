@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide Thumb;
 
@@ -136,6 +138,7 @@ class _CommunityScreenState extends State<CommunityScreen> {
   ];
 
   final _repo = PostRepository.instance;
+  final _community = CommunityRepository.instance;
   int _tab = 0;
   String _category = 'all';
   final Set<String> _liked = {'emma-headphones'};
@@ -148,7 +151,18 @@ class _CommunityScreenState extends State<CommunityScreen> {
     ProfileRepository.instance.load();
     _repo.load();
     MarketRepository.instance.load();
+    _community.addListener(_onCommunityChanged);
     _loadFollowing();
+  }
+
+  @override
+  void dispose() {
+    _community.removeListener(_onCommunityChanged);
+    super.dispose();
+  }
+
+  void _onCommunityChanged() {
+    unawaited(_loadFollowing());
   }
 
   Future<void> _loadFollowing() async {
@@ -274,7 +288,11 @@ class _CommunityScreenState extends State<CommunityScreen> {
         ],
       ),
       child: ListenableBuilder(
-        listenable: Listenable.merge([_repo, MarketRepository.instance]),
+        listenable: Listenable.merge([
+          _repo,
+          _community,
+          MarketRepository.instance,
+        ]),
         builder: (context, _) {
           final posts = _visible;
           return Column(
@@ -554,11 +572,11 @@ class _CommunityScreenState extends State<CommunityScreen> {
                 },
               ),
               const SizedBox(width: 18),
-              _action(
-                Icons.chat_bubble_outline,
-                const Color(0xFF526477),
-                '${p.comments}',
-                () => _showComments(p),
+              CommunityCommentCount(
+                postId: p.id,
+                initialCount: p.comments,
+                repository: _community,
+                onTap: () => _showComments(p),
               ),
               const Spacer(),
               IconButton(
@@ -725,37 +743,244 @@ class _CommunityScreenState extends State<CommunityScreen> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => SafeArea(
+      builder: (_) => CommunityCommentsSheet(
+        postId: p.id,
+        authorName: ProfileRepository.instance.profile.value.shortName,
+        initialCount: p.comments,
+        repository: _community,
+      ),
+    );
+  }
+}
+
+class CommunityCommentCount extends StatelessWidget {
+  const CommunityCommentCount({
+    super.key,
+    required this.postId,
+    required this.initialCount,
+    required this.repository,
+    required this.onTap,
+  });
+
+  final String postId;
+  final int initialCount;
+  final CommunityCommentStore repository;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => StreamBuilder<List<PostComment>>(
+    stream: repository.watchSharedComments(postId),
+    builder: (context, snapshot) {
+      final count = initialCount + (snapshot.data?.length ?? 0);
+      return InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(20),
         child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            20,
-            20,
-            20 + MediaQuery.viewInsetsOf(ctx).bottom,
-          ),
-          child: Column(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          child: Row(
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              const Icon(
+                Icons.chat_bubble_outline,
+                color: Color(0xFF526477),
+                size: 19,
+              ),
+              const SizedBox(width: 5),
               Text(
-                'Comments (${p.comments})',
+                '$count',
                 style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF26323A),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
                 ),
               ),
-              const SizedBox(height: 12),
-              const Text(
-                'Comments need a server, so they are not saved yet.',
-                style: TextStyle(color: kMuted),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
+class CommunityCommentsSheet extends StatefulWidget {
+  const CommunityCommentsSheet({
+    super.key,
+    required this.postId,
+    required this.authorName,
+    this.initialCount = 0,
+    required this.repository,
+  });
+
+  final String postId;
+  final String authorName;
+  final int initialCount;
+  final CommunityCommentStore repository;
+
+  @override
+  State<CommunityCommentsSheet> createState() => _CommunityCommentsSheetState();
+}
+
+class _CommunityCommentsSheetState extends State<CommunityCommentsSheet> {
+  final _textController = TextEditingController();
+  late final Stream<List<PostComment>> _comments;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _comments = widget.repository.watchSharedComments(widget.postId);
+  }
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final text = _textController.text.trim();
+    if (text.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    try {
+      await widget.repository.addComment(
+        PostComment(
+          id: widget.repository.newCommentId(widget.postId),
+          postId: widget.postId,
+          author: widget.authorName,
+          text: text,
+          createdAt: DateTime.now(),
+        ),
+      );
+      _textController.clear();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not add comment: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(20, 16, 20, 12 + viewInsets.bottom),
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * 0.62,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              StreamBuilder<List<PostComment>>(
+                stream: _comments,
+                builder: (context, snapshot) => Text(
+                  'Comments (${widget.initialCount + (snapshot.data?.length ?? 0)})',
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
+              ValueListenableBuilder<String?>(
+                valueListenable: widget.repository.commentSyncError,
+                builder: (context, error, _) => error == null
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          error,
+                          style: const TextStyle(
+                            color: Colors.red,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+              ),
+              Expanded(
+                child: StreamBuilder<List<PostComment>>(
+                  stream: _comments,
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return Center(
+                        child: Text(
+                          'Could not load comments: ${snapshot.error}',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.red),
+                        ),
+                      );
+                    }
+                    if (!snapshot.hasData) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    final comments = snapshot.data!;
+                    if (comments.isEmpty) {
+                      return const Center(
+                        child: Text(
+                          'No comments yet. Be the first to comment.',
+                          style: TextStyle(color: kMuted),
+                        ),
+                      );
+                    }
+                    return ListView.separated(
+                      itemCount: comments.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 12),
+                      itemBuilder: (context, index) {
+                        final comment = comments[index];
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    comment.author,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  comment.timeAgo,
+                                  style: const TextStyle(
+                                    color: kMuted,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(comment.text),
+                          ],
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 10),
               TextField(
+                controller: _textController,
+                minLines: 1,
+                maxLines: 3,
+                maxLength: 500,
+                textInputAction: TextInputAction.send,
+                onSubmitted: (_) => _submit(),
                 decoration: InputDecoration(
                   hintText: 'Write a comment...',
+                  counterText: '',
                   suffixIcon: IconButton(
-                    onPressed: () => Navigator.pop(ctx),
-                    icon: const Icon(Icons.send_rounded, color: kGreen),
+                    onPressed: _sending ? null : _submit,
+                    icon: _sending
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.send_rounded, color: kGreen),
                   ),
                   border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(24),

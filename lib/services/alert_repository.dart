@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'app_database.dart';
+import 'user_data_sync.dart';
 
 class PriceAlert {
   final String id;
@@ -25,6 +28,17 @@ class PriceAlert {
 
   bool get isTriggered => triggeredAt != null;
 
+  Map<String, Object?> toMap() => {
+    'id': id,
+    'item': item,
+    'image': image,
+    'target_price': targetPrice,
+    'created_at': createdAt.toIso8601String(),
+    'triggered_at': triggeredAt?.toIso8601String(),
+    'triggered_price': triggeredPrice,
+    'triggered_store': triggeredStore,
+  };
+
   factory PriceAlert.fromMap(Map<String, Object?> m) => PriceAlert(
     id: m['id'] as String,
     item: m['item'] as String,
@@ -42,7 +56,11 @@ class PriceAlert {
 /// Price alerts. An alert triggers when a price you save for that item is at
 /// or below your target. Screens listen to this object and update by themselves.
 class AlertRepository extends ChangeNotifier {
-  AlertRepository._();
+  AlertRepository._() {
+    UserDataSync.instance.addCollectionListener('alerts', () {
+      unawaited(load());
+    });
+  }
   static final AlertRepository instance = AlertRepository._();
 
   List<PriceAlert> _alerts = const [];
@@ -65,19 +83,22 @@ class AlertRepository extends ChangeNotifier {
     required double target,
   }) async {
     final db = await AppDatabase.instance.database;
-    await db.insert('alerts', {
+    final row = <String, Object?>{
       'id': DateTime.now().microsecondsSinceEpoch.toString(),
       'item': item,
       'image': image,
       'target_price': target,
       'created_at': DateTime.now().toIso8601String(),
-    });
+    };
+    await db.insert('alerts', row);
+    await UserDataSync.instance.upsert('alerts', row);
     await load();
   }
 
   Future<void> delete(String id) async {
     final db = await AppDatabase.instance.database;
     await db.delete('alerts', where: 'id = ?', whereArgs: [id]);
+    await UserDataSync.instance.delete('alerts', id);
     await load();
   }
 
@@ -90,6 +111,10 @@ class AlertRepository extends ChangeNotifier {
       where: 'id = ?',
       whereArgs: [id],
     );
+    final rows = await db.query('alerts', where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      await UserDataSync.instance.upsert('alerts', rows.first);
+    }
     await load();
   }
 
@@ -123,6 +148,21 @@ class AlertRepository extends ChangeNotifier {
       );
     }
     await batch.commit(noResult: true);
+    for (final alert in hit) {
+      await UserDataSync.instance.upsert(
+        'alerts',
+        PriceAlert(
+          id: alert.id,
+          item: alert.item,
+          image: alert.image,
+          targetPrice: alert.targetPrice,
+          createdAt: alert.createdAt,
+          triggeredAt: date,
+          triggeredPrice: price,
+          triggeredStore: store,
+        ).toMap(),
+      );
+    }
     await load();
 
     return [

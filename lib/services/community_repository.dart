@@ -1,7 +1,14 @@
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'dart:async';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart'
+    show ChangeNotifier, ValueListenable, ValueNotifier, debugPrint;
 import 'package:sqflite/sqflite.dart';
 
 import 'app_database.dart';
+import 'user_data_sync.dart';
 
 /// Name and photo shown on the posts you write.
 const String kMyName = 'Alex C.';
@@ -131,8 +138,17 @@ class PostComment {
     postId: m['post_id'] as String,
     author: m['author'] as String,
     text: m['text'] as String,
-    createdAt: DateTime.parse(m['created_at'] as String),
+    createdAt: m['created_at'] is Timestamp
+        ? (m['created_at'] as Timestamp).toDate()
+        : DateTime.parse(m['created_at'] as String),
   );
+}
+
+abstract interface class CommunityCommentStore {
+  ValueListenable<String?> get commentSyncError;
+  Stream<List<PostComment>> watchSharedComments(String postId);
+  String newCommentId(String postId);
+  Future<void> addComment(PostComment comment);
 }
 
 /// "Just now", "5m ago", "2h ago", "3d ago" or the date.
@@ -145,19 +161,33 @@ String timeAgoFor(DateTime time) {
   return '${time.day}/${time.month}/${time.year}';
 }
 
-/// Saves Community data in the phone's SQLite database (same database as
-/// prices and receipts): your posts, who you follow, and your comments.
+/// Caches Community data locally and synchronizes it to the signed-in user's
+/// Firestore subcollections: posts, followed names, and comments.
 ///
 /// The tables are created automatically the first time they are needed
 /// (CREATE TABLE IF NOT EXISTS), so the database version does not change.
-/// Everything lives on this phone; other users cannot see it.
-class CommunityRepository {
-  CommunityRepository._();
+/// These private records are not shared with other accounts.
+class CommunityRepository extends ChangeNotifier
+    implements CommunityCommentStore {
+  CommunityRepository._() {
+    for (final collection in [
+      'community_posts',
+      'community_follows',
+      'community_comments',
+    ]) {
+      UserDataSync.instance.addCollectionListener(collection, notifyListeners);
+    }
+  }
   static final CommunityRepository instance = CommunityRepository._();
 
   static const _posts = 'community_posts';
   static const _follows = 'community_follows';
   static const _comments = 'community_comments';
+  static const _publicPosts = 'community_posts';
+
+  FirebaseFirestore get _firestore => FirebaseFirestore.instance;
+  @override
+  final ValueNotifier<String?> commentSyncError = ValueNotifier<String?>(null);
 
   Future<Database>? _ready;
 
@@ -228,6 +258,8 @@ class CommunityRepository {
       post.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    await UserDataSync.instance.upsert('community_posts', post.toMap());
+    notifyListeners();
   }
 
   Future<void> setLiked(String id, bool liked, int likes) async {
@@ -238,6 +270,11 @@ class CommunityRepository {
       where: 'id = ?',
       whereArgs: [id],
     );
+    final rows = await db.query(_posts, where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      await UserDataSync.instance.upsert('community_posts', rows.first);
+    }
+    notifyListeners();
   }
 
   Future<void> setSaved(String id, bool saved) async {
@@ -248,13 +285,32 @@ class CommunityRepository {
       where: 'id = ?',
       whereArgs: [id],
     );
+    final rows = await db.query(_posts, where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      await UserDataSync.instance.upsert('community_posts', rows.first);
+    }
+    notifyListeners();
   }
 
   /// Only posts written by the user can be deleted (their comments too).
   Future<void> delete(String id) async {
     final db = await _open();
+    final comments = await db.query(
+      _comments,
+      columns: ['id'],
+      where: 'post_id = ?',
+      whereArgs: [id],
+    );
     await db.delete(_posts, where: 'id = ? AND mine = 1', whereArgs: [id]);
     await db.delete(_comments, where: 'post_id = ?', whereArgs: [id]);
+    await UserDataSync.instance.delete('community_posts', id);
+    for (final comment in comments) {
+      await UserDataSync.instance.delete(
+        'community_comments',
+        comment['id'] as String,
+      );
+    }
+    notifyListeners();
   }
 
   // ------------------------------------------------------------ following
@@ -268,16 +324,78 @@ class CommunityRepository {
   Future<void> setFollowing(String userName, bool follow) async {
     final db = await _open();
     if (follow) {
-      await db.insert(_follows, {
-        'user_name': userName,
-      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      final row = <String, Object?>{'user_name': userName};
+      await db.insert(
+        _follows,
+        row,
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      await UserDataSync.instance.upsert('community_follows', row);
     } else {
       await db.delete(_follows, where: 'user_name = ?', whereArgs: [userName]);
+      await UserDataSync.instance.delete('community_follows', userName);
     }
+    notifyListeners();
   }
 
   // ------------------------------------------------------------- comments
-  /// Comments you wrote on one post, oldest first.
+  /// Shared comments on a feed post, oldest first.
+  @override
+  Stream<List<PostComment>> watchSharedComments(String postId) {
+    if (Firebase.apps.isEmpty) return Stream.value(const []);
+    return _firestore
+        .collection(_publicPosts)
+        .doc(postId)
+        .collection('comments')
+        .orderBy('created_at')
+        .snapshots()
+        .map(
+          (snapshot) => [
+            for (final doc in snapshot.docs)
+              PostComment.fromMap({...doc.data(), 'id': doc.id}),
+          ],
+        );
+  }
+
+  @override
+  String newCommentId(String postId) => _firestore
+      .collection(_publicPosts)
+      .doc(postId)
+      .collection('comments')
+      .doc()
+      .id;
+
+  /// Publishes a comment; Firestore's local cache shows it before server ack.
+  @override
+  Future<void> addComment(PostComment comment) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) throw StateError('Sign in to comment.');
+
+    final payload = <String, Object?>{
+      ...comment.toMap(),
+      'author_uid': uid,
+      'created_at': Timestamp.fromDate(comment.createdAt),
+    };
+    commentSyncError.value = null;
+    unawaited(
+      _firestore
+          .collection(_publicPosts)
+          .doc(comment.postId)
+          .collection('comments')
+          .doc(comment.id)
+          .set(payload)
+          .then<void>((_) {
+            commentSyncError.value = null;
+          })
+          .catchError((Object error, StackTrace stackTrace) {
+            final message = 'Could not sync comment: $error';
+            debugPrint(message);
+            commentSyncError.value = message;
+          }),
+    );
+  }
+
+  /// Legacy comments cached on this device, oldest first.
   Future<List<PostComment>> loadComments(String postId) async {
     final db = await _open();
     final rows = await db.query(
@@ -287,15 +405,6 @@ class CommunityRepository {
       orderBy: 'created_at ASC',
     );
     return [for (final r in rows) PostComment.fromMap(r)];
-  }
-
-  Future<void> addComment(PostComment comment) async {
-    final db = await _open();
-    await db.insert(
-      _comments,
-      comment.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
   }
 
   /// How many comments you wrote on each post: {postId: count}.
@@ -312,7 +421,22 @@ class CommunityRepository {
   /// Removes the people you follow and your comments.
   Future<void> clearAll() async {
     final db = await _open();
+    final follows = await db.query(_follows, columns: ['user_name']);
+    final comments = await db.query(_comments, columns: ['id']);
     await db.delete(_follows);
     await db.delete(_comments);
+    for (final row in follows) {
+      await UserDataSync.instance.delete(
+        'community_follows',
+        row['user_name'] as String,
+      );
+    }
+    for (final row in comments) {
+      await UserDataSync.instance.delete(
+        'community_comments',
+        row['id'] as String,
+      );
+    }
+    notifyListeners();
   }
 }

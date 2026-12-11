@@ -1,5 +1,7 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../services/auth_service.dart';
 import '../services/market_repository.dart';
 import 'settings_screen.dart';
 import 'shopping_list_screen.dart';
@@ -442,11 +444,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 ),
                               ),
                               const SizedBox(height: 2),
-                              Text(
-                                widget.userEmail,
-                                style: const TextStyle(
-                                  color: Color(0xFF2B3A33),
-                                  fontSize: 16,
+                              StreamBuilder<User?>(
+                                stream: AuthService.instance.authStateChanges,
+                                initialData: AuthService.instance.currentUser,
+                                builder: (context, snapshot) => Text(
+                                  snapshot.data?.email ??
+                                      (snapshot.data == null
+                                          ? widget.userEmail
+                                          : ''),
+                                  style: const TextStyle(
+                                    color: Color(0xFF2B3A33),
+                                    fontSize: 16,
+                                  ),
                                 ),
                               ),
                             ],

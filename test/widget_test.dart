@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:price_sphere_app/screens/add_price_screen.dart';
+import 'package:price_sphere_app/screens/auth_screen.dart';
 import 'package:price_sphere_app/screens/community_screen.dart';
 import 'package:price_sphere_app/screens/edit_profile_screen.dart';
 import 'package:price_sphere_app/screens/home_screen.dart';
@@ -11,7 +15,9 @@ import 'package:price_sphere_app/data/catalog_helpers.dart';
 import 'package:price_sphere_app/data/market_data.dart';
 import 'package:price_sphere_app/services/alert_repository.dart';
 import 'package:price_sphere_app/services/app_database.dart';
+import 'package:price_sphere_app/services/community_repository.dart';
 import 'package:price_sphere_app/services/market_repository.dart';
+import 'package:price_sphere_app/services/price_repository.dart';
 import 'package:price_sphere_app/services/profile_repository.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart' as sqflite_ffi;
@@ -28,6 +34,42 @@ Future<void> _waitForDatabaseCallbacks(WidgetTester tester) async {
     () => Future<void>.delayed(const Duration(milliseconds: 100)),
   );
   await tester.pump();
+}
+
+class _MemoryCommentStore implements CommunityCommentStore {
+  _MemoryCommentStore(this._comments);
+
+  final List<PostComment> _comments;
+  final StreamController<List<PostComment>> _changes =
+      StreamController<List<PostComment>>.broadcast(sync: true);
+
+  @override
+  final ValueNotifier<String?> commentSyncError = ValueNotifier<String?>(null);
+
+  @override
+  Stream<List<PostComment>> watchSharedComments(String postId) =>
+      Stream<List<PostComment>>.multi((controller) {
+        controller.add(List.unmodifiable(_comments));
+        final subscription = _changes.stream.listen(
+          controller.add,
+          onError: controller.addError,
+        );
+        controller.onCancel = subscription.cancel;
+      }, isBroadcast: true);
+
+  @override
+  String newCommentId(String postId) => 'new-comment';
+
+  @override
+  Future<void> addComment(PostComment comment) async {
+    _comments.add(comment);
+    _changes.add(List.unmodifiable(_comments));
+  }
+
+  Future<void> dispose() async {
+    await _changes.close();
+    commentSyncError.dispose();
+  }
 }
 
 void main() {
@@ -52,6 +94,124 @@ void main() {
 
     expect(database?.isOpen, isTrue);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('stale sync acknowledgements preserve newer local operations', (
+    tester,
+  ) async {
+    const uid = 'sync-ledger-test';
+    await tester.runAsync(() async {
+      await AppDatabase.instance.savePendingUserData(
+        uid: uid,
+        collection: 'items',
+        documentId: 'item-1',
+        operation: 'upsert',
+        payloadJson: '{"id":"item-1","name":"First"}',
+      );
+      await AppDatabase.instance.savePendingUserData(
+        uid: uid,
+        collection: 'items',
+        documentId: 'item-1',
+        operation: 'delete',
+      );
+      await AppDatabase.instance.clearPendingUserData(
+        uid: uid,
+        collection: 'items',
+        documentId: 'item-1',
+        operation: 'upsert',
+        payloadJson: '{"id":"item-1","name":"First"}',
+      );
+
+      final pending = await AppDatabase.instance.pendingUserData(
+        uid: uid,
+        collection: 'items',
+      );
+      expect(pending.single['operation'], 'delete');
+
+      await AppDatabase.instance.clearPendingUserData(
+        uid: uid,
+        collection: 'items',
+        documentId: 'item-1',
+        operation: 'delete',
+      );
+    });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('community comment sheet shows and adds shared comments', (
+    tester,
+  ) async {
+    final comments = _MemoryCommentStore([
+      PostComment(
+        id: 'existing',
+        postId: 'post',
+        author: 'Sam',
+        text: 'Existing comment',
+        createdAt: DateTime.now(),
+      ),
+    ]);
+    addTearDown(comments.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CommunityCommentsSheet(
+            postId: 'post',
+            authorName: 'Alex C.',
+            repository: comments,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Comments (1)'), findsOneWidget);
+    expect(find.text('Existing comment'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'My new comment');
+    await tester.tap(find.byIcon(Icons.send_rounded));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Comments (2)'), findsOneWidget);
+    expect(find.text('My new comment'), findsOneWidget);
+    expect(find.text('Alex C.'), findsOneWidget);
+  });
+
+  testWidgets('community feed comment count increases for new comments', (
+    tester,
+  ) async {
+    final comments = _MemoryCommentStore([]);
+    addTearDown(comments.dispose);
+    var opened = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CommunityCommentCount(
+            postId: 'post',
+            initialCount: 28,
+            repository: comments,
+            onTap: () => opened = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('28'), findsOneWidget);
+
+    await comments.addComment(
+      PostComment(
+        id: 'new',
+        postId: 'post',
+        author: 'Alex C.',
+        text: 'A new comment',
+        createdAt: DateTime.now(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('29'), findsOneWidget);
+    await tester.tap(find.byType(CommunityCommentCount));
+    expect(opened, isTrue);
+  });
 
   testWidgets('Amazon logo is bundled at the lowercase asset path', (
     tester,
@@ -86,6 +246,46 @@ void main() {
 
     final getStartedButton = find.widgetWithText(ElevatedButton, 'Get Started');
     expect(932 - tester.getBottomRight(getStartedButton).dy, lessThan(110));
+  });
+
+  testWidgets('account creation requires a name before submission', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: AuthScreen()));
+
+    final scrollable = find.byType(Scrollable).first;
+    await tester.scrollUntilVisible(
+      find.text('New to PriceSphere? Create an account'),
+      200,
+      scrollable: scrollable,
+    );
+    await tester.tap(find.text('New to PriceSphere? Create an account'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Create account'),
+      200,
+      scrollable: scrollable,
+    );
+    await tester.tap(find.text('Create account'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Enter your name.'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Google sign-in button displays the Google brand icon', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: AuthScreen()));
+
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is FaIcon &&
+            widget.icon?.codePoint == FontAwesomeIcons.google.codePoint,
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('home fits compact and tall mobile viewports', (tester) async {
@@ -198,7 +398,7 @@ void main() {
               image: '',
               last: 1.95,
               change: 0,
-              history: {},
+              history: [],
             ),
           ],
         ),
@@ -208,7 +408,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('My Prices insights shows tracked item summaries', (
+  testWidgets('My Prices shows only saved price history, including catalog', (
     tester,
   ) async {
     addTearDown(() {
@@ -219,42 +419,79 @@ void main() {
       ..physicalSize = const Size(320, 568)
       ..devicePixelRatio = 1;
 
-    await tester.pumpWidget(const MaterialApp(home: MyPricesScreen()));
-    expect(find.text(r'Last: $1.95'), findsOneWidget);
-    expect(find.text(r'Last: $3.49'), findsOneWidget);
-    expect(find.text(r'Last: $6.99'), findsOneWidget);
-    expect(find.text(r'Last: $349.99'), findsOneWidget);
-    expect(find.text('+8.3%'), findsOneWidget);
-    expect(find.text('+12.9%'), findsOneWidget);
-    expect(find.text('+5.1%'), findsOneWidget);
-    expect(find.text('−12.0%'), findsOneWidget);
+    final idPrefix = DateTime.now().microsecondsSinceEpoch.toString();
+    addTearDown(
+      () => tester.runAsync(() async {
+        await PriceRepository.instance.delete('${idPrefix}_old');
+        await PriceRepository.instance.delete('${idPrefix}_new');
+        final catalogPrice = MarketRepository.instance
+            .userPrices('airpods-pro')
+            .where((price) => price.price == 189.99)
+            .firstOrNull;
+        if (catalogPrice != null) {
+          await MarketRepository.instance.deletePrice(catalogPrice);
+        }
+      }),
+    );
+    await tester.runAsync(() async {
+      await PriceRepository.instance.add(
+        PriceEntry(
+          id: '${idPrefix}_old',
+          item: 'Milk 1L',
+          price: 2.50,
+          store: 'Target',
+          date: DateTime(2024, 3, 10),
+        ),
+      );
+      await PriceRepository.instance.add(
+        PriceEntry(
+          id: '${idPrefix}_new',
+          item: 'Milk 1L',
+          price: 3.00,
+          store: 'Walmart',
+          date: DateTime(2025, 6, 12),
+        ),
+      );
+      await MarketRepository.instance.addPrice('airpods-pro', 'Amazon', 189.99);
+    });
 
-    await tester.tap(find.text('Insights'));
+    await tester.runAsync(
+      () => tester.pumpWidget(const MaterialApp(home: MyPricesScreen())),
+    );
+    await _waitForDatabaseCallbacks(tester);
     await tester.pumpAndSettle();
 
-    expect(find.text('My Price Insights'), findsOneWidget);
-    expect(find.text('Price Changes (Your Items)'), findsOneWidget);
-    expect(find.text('+14.2%'), findsOneWidget);
-    expect(find.text('4 items'), findsOneWidget);
-    expect(find.text('+18.6%'), findsOneWidget);
-    expect(find.text('1 item'), findsOneWidget);
-    expect(find.text('-12.0%'), findsOneWidget);
-    expect(find.text('2 items'), findsOneWidget);
-    expect(find.text('0.0%'), findsOneWidget);
-    expect(find.text('Add Price'), findsNothing);
+    expect(find.text('Milk 1L'), findsOneWidget);
+    expect(find.text(r'Last: $3.00'), findsOneWidget);
+    expect(find.text('Apple AirPods Pro'), findsOneWidget);
+    expect(find.text(r'Last: $189.99'), findsOneWidget);
+    expect(find.text('Eggs (12)'), findsNothing);
+
+    final milk = find.ancestor(
+      of: find.text('Milk 1L'),
+      matching: find.byType(InkWell),
+    );
+    await tester.tap(milk.first);
+    await tester.pumpAndSettle();
+    expect(find.text(r'$3.00'), findsWidgets);
+    expect(find.text('Your recorded prices'), findsOneWidget);
+    expect(find.text('3/10'), findsOneWidget);
+    expect(find.text('6/12'), findsOneWidget);
     expect(tester.takeException(), isNull);
-
-    await tester.tap(find.text('6M'));
-    await tester.pumpAndSettle();
-    expect(find.text('(last 6 months)'), findsOneWidget);
 
     await tester.tap(find.byIcon(Icons.chevron_left));
     await tester.pumpAndSettle();
-    expect(find.text('My Prices'), findsNWidgets(2));
-    expect(find.text('Add Price'), findsOneWidget);
+    await tester.tap(find.text('Apple AirPods Pro'));
+    await tester.pumpAndSettle();
+    expect(find.text('Your recorded prices'), findsOneWidget);
+    expect(find.text('No price history available yet'), findsNothing);
+    await tester.tap(find.byIcon(Icons.chevron_left));
+    await tester.pumpAndSettle();
   });
 
-  testWidgets('tapping Milk opens its price history page', (tester) async {
+  testWidgets('My Prices does not show products with sample prices', (
+    tester,
+  ) async {
     addTearDown(() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
@@ -263,25 +500,20 @@ void main() {
       ..physicalSize = const Size(320, 568)
       ..devicePixelRatio = 1;
 
-    await tester.pumpWidget(const MaterialApp(home: MyPricesScreen()));
-    expect(tester.takeException(), isNull, reason: 'My Prices item list');
-    await tester.tap(find.text('Milk 1L'));
+    await tester.runAsync(
+      () => tester.pumpWidget(const MaterialApp(home: MyPricesScreen())),
+    );
+    await _waitForDatabaseCallbacks(tester);
     await tester.pumpAndSettle();
 
-    expect(find.text('My History'), findsOneWidget);
-    expect(find.text('+62.5%'), findsOneWidget);
-    expect(find.text('Your purchase prices (per 1L)'), findsOneWidget);
-    expect(find.text('2021'), findsNWidgets(2));
-    expect(find.text('2025'), findsNWidgets(2));
+    expect(
+      find.text(
+        'No saved prices yet. Add a price from a product category to start your history.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Milk 1L'), findsNothing);
     expect(tester.takeException(), isNull);
-
-    await tester.tap(find.text('Market Prices'));
-    await tester.pumpAndSettle();
-    expect(find.text('Compare Prices'), findsOneWidget);
-
-    await tester.tap(find.byIcon(Icons.chevron_left));
-    await tester.pumpAndSettle();
-    expect(find.text('My History'), findsOneWidget);
   });
 
   testWidgets('Community shows deal feed and category filters', (tester) async {

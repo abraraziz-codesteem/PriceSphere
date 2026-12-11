@@ -4,6 +4,7 @@ import 'package:sqflite/sqflite.dart';
 import 'alert_repository.dart';
 import 'app_database.dart';
 import 'receipt_repository.dart';
+import 'user_data_sync.dart';
 
 /// One purchase price the user saved (manually or from a receipt).
 class PriceEntry {
@@ -71,8 +72,11 @@ class CustomItem {
   );
 }
 
-class PriceRepository {
-  PriceRepository._();
+class PriceRepository extends ChangeNotifier {
+  PriceRepository._() {
+    UserDataSync.instance.addCollectionListener('entries', notifyListeners);
+    UserDataSync.instance.addCollectionListener('items', notifyListeners);
+  }
   static final PriceRepository instance = PriceRepository._();
 
   // Kept so older code (the Profile screen) keeps working.
@@ -94,6 +98,8 @@ class PriceRepository {
       entry.toMap(),
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
+    await UserDataSync.instance.upsert('entries', entry.toMap());
+    notifyListeners();
     final triggered = await AlertRepository.instance.evaluate(
       item: entry.item,
       price: entry.price,
@@ -107,6 +113,8 @@ class PriceRepository {
   Future<void> delete(String id) async {
     final db = await AppDatabase.instance.database;
     await db.delete('entries', where: 'id = ?', whereArgs: [id]);
+    await UserDataSync.instance.delete('entries', id);
+    notifyListeners();
     await ReceiptRepository.instance.load();
   }
 
@@ -148,6 +156,8 @@ class PriceRepository {
         item.toMap(),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+      await UserDataSync.instance.upsert('items', item.toMap());
+      notifyListeners();
 
       debugPrint('ADD ITEM 4: Insert completed');
 

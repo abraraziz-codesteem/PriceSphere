@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-/// Central SQLite database manager.
+/// Local SQLite cache and one-time migration source for user data.
 class AppDatabase {
   AppDatabase._();
 
@@ -65,6 +65,8 @@ class AppDatabase {
 
     try {
       await _importOldPrefs(db);
+      await _createCommunityTables(db);
+      await _createLocalCacheTables(db);
       return db;
     } catch (_) {
       await db.close();
@@ -262,6 +264,173 @@ class AppDatabase {
         liked INTEGER NOT NULL DEFAULT 0
       )
     ''');
+    await _createCommunityTables(db);
+  }
+
+  static Future<void> _createCommunityTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS community_posts (
+        id TEXT PRIMARY KEY,
+        author TEXT NOT NULL,
+        avatar TEXT,
+        text TEXT NOT NULL,
+        category TEXT NOT NULL,
+        following INTEGER NOT NULL DEFAULT 0,
+        mine INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        deal_product TEXT,
+        deal_image TEXT,
+        deal_price REAL,
+        deal_discount INTEGER,
+        deal_store TEXT,
+        deal_store_logo TEXT,
+        likes INTEGER NOT NULL DEFAULT 0,
+        comments INTEGER NOT NULL DEFAULT 0,
+        liked INTEGER NOT NULL DEFAULT 0,
+        saved INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS community_follows (
+        user_name TEXT PRIMARY KEY
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS community_comments (
+        id TEXT PRIMARY KEY,
+        post_id TEXT NOT NULL,
+        author TEXT NOT NULL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_community_comments_post '
+      'ON community_comments(post_id)',
+    );
+  }
+
+  static Future<void> _createLocalCacheTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS local_receipt_pages (
+        uid TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        local_path TEXT NOT NULL,
+        PRIMARY KEY (uid, page_id)
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS pending_user_data (
+        uid TEXT NOT NULL,
+        collection TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        payload_json TEXT,
+        PRIMARY KEY (uid, collection, document_id)
+      )
+    ''');
+  }
+
+  Future<void> saveReceiptPagePath({
+    required String uid,
+    required String pageId,
+    required String path,
+  }) async {
+    final db = await database;
+    await db.insert('local_receipt_pages', {
+      'uid': uid,
+      'page_id': pageId,
+      'local_path': path,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> deleteReceiptPagePath({
+    required String uid,
+    required String pageId,
+  }) async {
+    final db = await database;
+    await db.delete(
+      'local_receipt_pages',
+      where: 'uid = ? AND page_id = ?',
+      whereArgs: [uid, pageId],
+    );
+  }
+
+  Future<void> savePendingUserData({
+    required String uid,
+    required String collection,
+    required String documentId,
+    required String operation,
+    String? payloadJson,
+  }) async {
+    final db = await database;
+    await db.insert('pending_user_data', {
+      'uid': uid,
+      'collection': collection,
+      'document_id': documentId,
+      'operation': operation,
+      'payload_json': payloadJson,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<Map<String, Object?>>> pendingUserData({
+    required String uid,
+    required String collection,
+  }) async {
+    final db = await database;
+    return db.query(
+      'pending_user_data',
+      where: 'uid = ? AND collection = ?',
+      whereArgs: [uid, collection],
+    );
+  }
+
+  Future<void> clearPendingUserData({
+    required String uid,
+    required String collection,
+    required String documentId,
+    required String operation,
+    String? payloadJson,
+  }) async {
+    final db = await database;
+    final payloadCondition = payloadJson == null
+        ? 'payload_json IS NULL'
+        : 'payload_json = ?';
+    final whereArgs = <Object?>[uid, collection, documentId, operation];
+    if (payloadJson != null) whereArgs.add(payloadJson);
+    await db.delete(
+      'pending_user_data',
+      where:
+          'uid = ? AND collection = ? AND document_id = ? '
+          'AND operation = ? AND $payloadCondition',
+      whereArgs: whereArgs,
+    );
+  }
+
+  Future<void> clearPendingUserDataForUid(String uid) async {
+    final db = await database;
+    await db.delete('pending_user_data', where: 'uid = ?', whereArgs: [uid]);
+  }
+
+  Future<void> clearUserData() async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (final table in [
+        'entries',
+        'items',
+        'receipts',
+        'receipt_pages',
+        'alerts',
+        'product_prices',
+        'shopping_items',
+        'posts',
+        'community_posts',
+        'community_follows',
+        'community_comments',
+      ]) {
+        await txn.delete(table);
+      }
+    });
   }
 
   static Future<void> _importOldPrefs(Database db) async {}

@@ -2,10 +2,17 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+class PriceHistoryPoint {
+  const PriceHistoryPoint({required this.date, required this.price});
+
+  final DateTime date;
+  final double price;
+}
+
 class ProductPriceHistoryScreen extends StatelessWidget {
   final String productName;
   final double currentPrice;
-  final Map<int, double> history;
+  final List<PriceHistoryPoint> history;
   final VoidCallback onMarketPricesTap;
 
   const ProductPriceHistoryScreen({
@@ -22,12 +29,11 @@ class ProductPriceHistoryScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final points = history.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
+    final points = [...history]..sort((a, b) => a.date.compareTo(b.date));
     final firstPoint = points.isEmpty ? null : points.first;
-    final change = firstPoint == null || firstPoint.value == 0
+    final change = firstPoint == null || firstPoint.price == 0
         ? null
-        : ((currentPrice - firstPoint.value) / firstPoint.value) * 100;
+        : ((currentPrice - firstPoint.price) / firstPoint.price) * 100;
 
     return MediaQuery.withClampedTextScaling(
       minScaleFactor: 0.9,
@@ -51,9 +57,9 @@ class ProductPriceHistoryScreen extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _priceSummary(change, firstPoint?.key),
+                          _priceSummary(change, firstPoint?.date.year),
                           const SizedBox(height: 12),
-                          if (points.length > 1)
+                          if (points.isNotEmpty)
                             _historyChart(points)
                           else
                             _emptyHistory(),
@@ -61,7 +67,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
                             const SizedBox(height: 14),
                             _purchaseHistoryCard(
                               firstPoint: firstPoint!,
-                              lastYear: points.last.key,
+                              lastPoint: points.last,
                             ),
                           ],
                         ],
@@ -266,12 +272,12 @@ class ProductPriceHistoryScreen extends StatelessWidget {
     );
   }
 
-  Widget _historyChart(List<MapEntry<int, double>> points) {
+  Widget _historyChart(List<PriceHistoryPoint> points) {
     const chartHeight = 178.0;
     const labelWidth = 44.0;
 
-    final minPrice = points.map((point) => point.value).reduce(math.min);
-    final maxPrice = points.map((point) => point.value).reduce(math.max);
+    final minPrice = points.map((point) => point.price).reduce(math.min);
+    final maxPrice = points.map((point) => point.price).reduce(math.max);
     final range = maxPrice - minPrice;
     final step = _niceStep(range == 0 ? maxPrice / 4 : range / 4);
     final axisMin = (minPrice / step).floor() * step;
@@ -311,7 +317,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
               Expanded(
                 child: CustomPaint(
                   painter: _PriceHistoryChartPainter(
-                    points: points.map((point) => point.value).toList(),
+                    points: points.map((point) => point.price).toList(),
                     minPrice: axisMin,
                     maxPrice: axisMax,
                     gridIntervals: tickCount,
@@ -337,15 +343,16 @@ class ProductPriceHistoryScreen extends StatelessWidget {
                   children: [
                     for (var i = 0; i < points.length; i++)
                       Positioned(
-                        left:
-                            inset +
-                            plotWidth * i / (points.length - 1) -
-                            labelWidth / 2,
+                        left: points.length == 1
+                            ? (box.maxWidth - labelWidth) / 2
+                            : inset +
+                                  plotWidth * i / (points.length - 1) -
+                                  labelWidth / 2,
                         width: labelWidth,
                         child: FittedBox(
                           fit: BoxFit.scaleDown,
                           child: Text(
-                            '${points[i].key}',
+                            '${points[i].date.month}/${points[i].date.day}',
                             style: const TextStyle(
                               color: Color(0xFF29333A),
                               fontSize: 13,
@@ -381,8 +388,8 @@ class ProductPriceHistoryScreen extends StatelessWidget {
   }
 
   Widget _purchaseHistoryCard({
-    required MapEntry<int, double> firstPoint,
-    required int lastYear,
+    required PriceHistoryPoint firstPoint,
+    required PriceHistoryPoint lastPoint,
   }) {
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
@@ -402,7 +409,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'Your purchase prices (per 1L)',
+            'Your recorded prices',
             style: TextStyle(
               color: _ink,
               fontSize: 14,
@@ -412,7 +419,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
           const SizedBox(height: 10),
           Row(
             children: [
-              Expanded(child: _priceDate(firstPoint.key, firstPoint.value)),
+              Expanded(child: _priceDate(firstPoint.date, firstPoint.price)),
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 8),
                 child: Icon(
@@ -421,7 +428,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
                   size: 28,
                 ),
               ),
-              Expanded(child: _priceDate(lastYear, currentPrice)),
+              Expanded(child: _priceDate(lastPoint.date, lastPoint.price)),
             ],
           ),
         ],
@@ -429,11 +436,11 @@ class ProductPriceHistoryScreen extends StatelessWidget {
     );
   }
 
-  Widget _priceDate(int year, double price) {
+  Widget _priceDate(DateTime date, double price) {
     return Column(
       children: [
         Text(
-          '$year',
+          '${date.month}/${date.day}/${date.year}',
           style: const TextStyle(
             color: Color(0xFF39454B),
             fontSize: 13,
@@ -495,7 +502,7 @@ class _PriceHistoryChartPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final plotWidth = size.width - (inset * 2);
     final priceRange = maxPrice - minPrice;
-    if (points.length < 2 || plotWidth <= 0 || priceRange <= 0) return;
+    if (points.isEmpty || plotWidth <= 0 || priceRange <= 0) return;
 
     // One gridline for every price label.
     final lines = gridIntervals < 1 ? 1 : gridIntervals;
@@ -513,10 +520,32 @@ class _PriceHistoryChartPainter extends CustomPainter {
     final coordinates = <Offset>[
       for (var index = 0; index < points.length; index++)
         Offset(
-          inset + plotWidth * index / (points.length - 1),
+          points.length == 1
+              ? size.width / 2
+              : inset + plotWidth * index / (points.length - 1),
           size.height - ((points[index] - minPrice) / priceRange) * size.height,
         ),
     ];
+    if (points.length == 1) {
+      final point = coordinates.single;
+      canvas.drawLine(
+        Offset(inset, size.height / 2),
+        Offset(size.width - inset, size.height / 2),
+        Paint()
+          ..color = const Color(0xFFE8ECE8)
+          ..strokeWidth = 1,
+      );
+      canvas.drawCircle(point, 7, Paint()..color = Colors.white);
+      canvas.drawCircle(
+        point,
+        7,
+        Paint()
+          ..color = _green
+          ..strokeWidth = 2
+          ..style = PaintingStyle.stroke,
+      );
+      return;
+    }
     final linePath = Path()..moveTo(coordinates.first.dx, coordinates.first.dy);
     for (final point in coordinates.skip(1)) {
       linePath.lineTo(point.dx, point.dy);

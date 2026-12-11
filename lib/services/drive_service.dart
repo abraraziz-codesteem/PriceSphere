@@ -22,9 +22,9 @@ class DriveService {
   DriveService._();
   static final DriveService instance = DriveService._();
 
-  // PASTE the OAuth client ID of type "Web application" from Google Cloud.
+  // Keep this aligned with the OAuth web client registered in Firebase.
   static const String _serverClientId =
-      '1029040144572-d1p9ctim0gdgld43f2i5dlf41fjcmi9a.apps.googleusercontent.com';
+      '267232476171-33qk7hsip9va42pdrhk295ju5dkkrghk.apps.googleusercontent.com';
   static const _scopes = <String>[drive.DriveApi.driveFileScope];
   static const _folderName = 'PriceSphere Receipts';
   static const _connectedKey = 'drive_connected';
@@ -40,9 +40,9 @@ class DriveService {
 
   Future<void> _ensureInitialized() async {
     try {
-      await (_init ??= GoogleSignIn.instance.initialize(
-        serverClientId: _serverClientId,
-      ));
+      await (_init ??= defaultTargetPlatform == TargetPlatform.android
+          ? GoogleSignIn.instance.initialize()
+          : GoogleSignIn.instance.initialize(serverClientId: _serverClientId));
     } catch (_) {
       _init = null; // try again next time
       rethrow;

@@ -1,0 +1,25 @@
+{
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "price-sphere",
+          "appId": "1:267232476171:android:62785fa8f9211e05061b0e",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "price-sphere",
+          "configurations": {
+            "android": "1:267232476171:android:62785fa8f9211e05061b0e"
+          }
+        }
+      }
+    }
+  }
+}

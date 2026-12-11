@@ -19,7 +19,7 @@ const _stores = <_Store>[
 ];
 
 /// Create Post screen (opened with the + button on Community).
-/// Saves the post in the local database and returns it to Community.
+/// Saves the post locally and synchronizes it to the signed-in user's account.
 class CreatePostScreen extends StatefulWidget {
   const CreatePostScreen({super.key});
 

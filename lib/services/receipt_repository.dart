@@ -3,9 +3,11 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'app_database.dart';
 import 'drive_service.dart';
+import 'user_data_sync.dart';
 
 class ReceiptPage {
   final String id;
@@ -50,10 +52,16 @@ class Receipt {
       pages.isNotEmpty && pages.every((p) => p.driveFileId != null);
 }
 
-/// Receipts: photos kept on the phone, backed up to Google Drive when
-/// connected. Screens listen to this object and update by themselves.
+/// Receipt records sync to Firestore. Photos stay on the phone and can also
+/// be backed up to Google Drive when connected.
 class ReceiptRepository extends ChangeNotifier {
-  ReceiptRepository._();
+  ReceiptRepository._() {
+    for (final collection in ['receipts', 'receipt_pages', 'entries']) {
+      UserDataSync.instance.addCollectionListener(collection, () {
+        unawaited(load());
+      });
+    }
+  }
   static final ReceiptRepository instance = ReceiptRepository._();
 
   List<Receipt> _receipts = const [];
@@ -110,8 +118,8 @@ class ReceiptRepository extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Saves the photos (one per page) on the phone and starts the upload to
-  /// Google Drive. Returns the new receipt id.
+  /// Saves the photos on the phone and starts the optional Google Drive
+  /// upload. Receipt metadata is synchronized separately to Firestore.
   Future<String> create({
     required String store,
     required DateTime date,
@@ -125,25 +133,41 @@ class ReceiptRepository extends ChangeNotifier {
     if (!await dir.exists()) await dir.create(recursive: true);
 
     final batch = db.batch();
-    batch.insert('receipts', {
+    final receiptRow = <String, Object?>{
       'id': id,
       'store': store,
       'receipt_date': date.toIso8601String(),
       'created_at': DateTime.now().toIso8601String(),
-    });
+    };
+    batch.insert('receipts', receiptRow);
+    final pageRows = <Map<String, Object?>>[];
     for (var i = 0; i < pages.length; i++) {
       final ext = _isPng(pages[i]) ? 'png' : 'jpg';
       final path = '${dir.path}/${id}_p${i + 1}.$ext';
       await File(path).writeAsBytes(pages[i], flush: true);
-      batch.insert('receipt_pages', {
+      final pageRow = <String, Object?>{
         'id': '${id}_p${i + 1}',
         'receipt_id': id,
         'page_index': i,
         'local_path': path,
         'drive_file_id': null,
-      });
+      };
+      batch.insert('receipt_pages', pageRow);
+      pageRows.add(pageRow);
+      final uid = UserDataSync.instance.activeUid;
+      if (uid != null) {
+        batch.insert('local_receipt_pages', {
+          'uid': uid,
+          'page_id': pageRow['id'],
+          'local_path': path,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
     }
     await batch.commit(noResult: true);
+    await UserDataSync.instance.upsert('receipts', receiptRow);
+    for (final pageRow in pageRows) {
+      await UserDataSync.instance.upsert('receipt_pages', pageRow);
+    }
     await load();
     unawaited(uploadPending());
     return id;
@@ -193,6 +217,17 @@ class ReceiptRepository extends ChangeNotifier {
           where: 'id = ?',
           whereArgs: [row['id']],
         );
+        final updatedPages = await db.query(
+          'receipt_pages',
+          where: 'id = ?',
+          whereArgs: [row['id']],
+        );
+        if (updatedPages.isNotEmpty) {
+          await UserDataSync.instance.upsert(
+            'receipt_pages',
+            updatedPages.first,
+          );
+        }
         await load(); // the list shows each page as it uploads
       }
     } catch (e) {
@@ -206,6 +241,11 @@ class ReceiptRepository extends ChangeNotifier {
   /// it stay in the history, and copies already in Drive are not touched.
   Future<void> delete(Receipt receipt) async {
     final db = await AppDatabase.instance.database;
+    final entries = await db.query(
+      'entries',
+      where: 'receipt_id = ?',
+      whereArgs: [receipt.id],
+    );
     await db.update(
       'entries',
       {'receipt_id': null},
@@ -218,6 +258,23 @@ class ReceiptRepository extends ChangeNotifier {
       whereArgs: [receipt.id],
     );
     await db.delete('receipts', where: 'id = ?', whereArgs: [receipt.id]);
+    await UserDataSync.instance.delete('receipts', receipt.id);
+    for (final page in receipt.pages) {
+      await UserDataSync.instance.delete('receipt_pages', page.id);
+      final uid = UserDataSync.instance.activeUid;
+      if (uid != null) {
+        await AppDatabase.instance.deleteReceiptPagePath(
+          uid: uid,
+          pageId: page.id,
+        );
+      }
+    }
+    for (final entry in entries) {
+      await UserDataSync.instance.upsert('entries', {
+        ...entry,
+        'receipt_id': null,
+      });
+    }
     for (final p in receipt.pages) {
       if (!p.hasLocal) continue;
       try {

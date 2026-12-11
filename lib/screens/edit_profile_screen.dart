@@ -6,6 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/profile_repository.dart';
+import '../services/settings_store.dart';
 
 /// Edit Profile screen: change your name and profile picture.
 /// Opens from the Profile page and returns `true` when saved.
@@ -147,6 +148,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     setState(() => _saving = true);
     try {
       await ProfileRepository.instance.save(name: name, photo: _photo);
+      await SettingsStore.instance.setName(name);
       if (!mounted) return;
       _snack('Profile updated');
       Navigator.of(context).pop(true);

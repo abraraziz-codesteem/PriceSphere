@@ -1,4 +1,4 @@
-package com.example.price_sphere_app
+package com.yourname.pricesphere
 
 import io.flutter.embedding.android.FlutterActivity
 

@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../data/market_data.dart';
 import 'app_database.dart';
+import 'user_data_sync.dart';
 
 String _newId() => DateTime.now().microsecondsSinceEpoch.toString();
 
@@ -51,7 +54,11 @@ class Comparison {
 }
 
 class MarketRepository extends ChangeNotifier {
-  MarketRepository._();
+  MarketRepository._() {
+    UserDataSync.instance.addCollectionListener('product_prices', () {
+      unawaited(load());
+    });
+  }
   static final MarketRepository instance = MarketRepository._();
 
   final Map<String, List<UserPrice>> _byProduct = {};
@@ -76,6 +83,10 @@ class MarketRepository extends ChangeNotifier {
   /// Prices the user added for a product, newest first.
   List<UserPrice> userPrices(String productId) =>
       (_byProduct[productId] ?? const <UserPrice>[]).reversed.toList();
+
+  List<UserPrice> get allUserPrices =>
+      [for (final prices in _byProduct.values) ...prices]
+        ..sort((a, b) => a.date.compareTo(b.date));
 
   /// Sample prices, with the newest price you added replacing a mall's price.
   Comparison compare(CatalogProduct p) {
@@ -108,13 +119,15 @@ class MarketRepository extends ChangeNotifier {
     final db = await AppDatabase.instance.database;
     final now = DateTime.now();
     final id = _newId();
-    await db.insert('product_prices', {
+    final row = <String, Object?>{
       'id': id,
       'product_id': productId,
       'mall': mall,
       'price': price,
       'created_at': now.toIso8601String(),
-    });
+    };
+    await db.insert('product_prices', row);
+    await UserDataSync.instance.upsert('product_prices', row);
     _byProduct
         .putIfAbsent(productId, () => [])
         .add(
@@ -132,6 +145,7 @@ class MarketRepository extends ChangeNotifier {
   Future<void> deletePrice(UserPrice p) async {
     final db = await AppDatabase.instance.database;
     await db.delete('product_prices', where: 'id = ?', whereArgs: [p.id]);
+    await UserDataSync.instance.delete('product_prices', p.id);
     _byProduct[p.productId]?.removeWhere((u) => u.id == p.id);
     notifyListeners();
   }
@@ -155,7 +169,11 @@ class ShoppingItem {
 }
 
 class ShoppingRepository extends ChangeNotifier {
-  ShoppingRepository._();
+  ShoppingRepository._() {
+    UserDataSync.instance.addCollectionListener('shopping_items', () {
+      unawaited(load());
+    });
+  }
   static final ShoppingRepository instance = ShoppingRepository._();
 
   List<ShoppingItem> _items = const [];
@@ -199,15 +217,25 @@ class ShoppingRepository extends ChangeNotifier {
         where: 'id = ?',
         whereArgs: [existing.id],
       );
+      final rows = await db.query(
+        'shopping_items',
+        where: 'id = ?',
+        whereArgs: [existing.id],
+      );
+      if (rows.isNotEmpty) {
+        await UserDataSync.instance.upsert('shopping_items', rows.first);
+      }
     } else {
-      await db.insert('shopping_items', {
+      final row = <String, Object?>{
         'id': _newId(),
         'product_id': productId,
         'name': name,
         'quantity': 1,
         'checked': 0,
         'created_at': DateTime.now().toIso8601String(),
-      });
+      };
+      await db.insert('shopping_items', row);
+      await UserDataSync.instance.upsert('shopping_items', row);
     }
     await load();
   }
@@ -220,6 +248,7 @@ class ShoppingRepository extends ChangeNotifier {
     final db = await AppDatabase.instance.database;
     if (quantity <= 0) {
       await db.delete('shopping_items', where: 'id = ?', whereArgs: [id]);
+      await UserDataSync.instance.delete('shopping_items', id);
     } else {
       await db.update(
         'shopping_items',
@@ -227,6 +256,14 @@ class ShoppingRepository extends ChangeNotifier {
         where: 'id = ?',
         whereArgs: [id],
       );
+      final rows = await db.query(
+        'shopping_items',
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (rows.isNotEmpty) {
+        await UserDataSync.instance.upsert('shopping_items', rows.first);
+      }
     }
     await load();
   }
@@ -241,6 +278,14 @@ class ShoppingRepository extends ChangeNotifier {
       where: 'id = ?',
       whereArgs: [id],
     );
+    final rows = await db.query(
+      'shopping_items',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    if (rows.isNotEmpty) {
+      await UserDataSync.instance.upsert('shopping_items', rows.first);
+    }
     await load();
   }
 
@@ -248,7 +293,15 @@ class ShoppingRepository extends ChangeNotifier {
 
   Future<void> clearChecked() async {
     final db = await AppDatabase.instance.database;
+    final checked = await db.query(
+      'shopping_items',
+      columns: ['id'],
+      where: 'checked = 1',
+    );
     await db.delete('shopping_items', where: 'checked = 1');
+    for (final row in checked) {
+      await UserDataSync.instance.delete('shopping_items', row['id'] as String);
+    }
     await load();
   }
 }
@@ -281,7 +334,11 @@ class UserPost {
 }
 
 class PostRepository extends ChangeNotifier {
-  PostRepository._();
+  PostRepository._() {
+    UserDataSync.instance.addCollectionListener('posts', () {
+      unawaited(load());
+    });
+  }
   static final PostRepository instance = PostRepository._();
 
   List<UserPost> _posts = const [];
@@ -319,7 +376,7 @@ class PostRepository extends ChangeNotifier {
     double? price,
   }) async {
     final db = await AppDatabase.instance.database;
-    await db.insert('posts', {
+    final row = <String, Object?>{
       'id': _newId(),
       'kind': kind,
       'category_id': categoryId,
@@ -330,7 +387,9 @@ class PostRepository extends ChangeNotifier {
       'created_at': DateTime.now().toIso8601String(),
       'likes': 0,
       'liked': 0,
-    });
+    };
+    await db.insert('posts', row);
+    await UserDataSync.instance.upsert('posts', row);
     await load();
   }
 
@@ -342,12 +401,17 @@ class PostRepository extends ChangeNotifier {
       where: 'id = ?',
       whereArgs: [p.id],
     );
+    final rows = await db.query('posts', where: 'id = ?', whereArgs: [p.id]);
+    if (rows.isNotEmpty) {
+      await UserDataSync.instance.upsert('posts', rows.first);
+    }
     await load();
   }
 
   Future<void> delete(String id) async {
     final db = await AppDatabase.instance.database;
     await db.delete('posts', where: 'id = ?', whereArgs: [id]);
+    await UserDataSync.instance.delete('posts', id);
     await load();
   }
 }
