@@ -87,6 +87,25 @@ void main() {
     expect(emojiForProduct(kProductById['face-cream']!), '🫧');
   });
 
+  test('catalog search returns matching products cheapest first', () {
+    final results = MarketRepository.instance.searchProducts('air');
+    final prices = results.map(
+      (result) => result.best?.price ?? double.infinity,
+    );
+    final sortedPrices = [...prices]..sort();
+
+    expect(results, isNotEmpty);
+    expect(
+      results.every(
+        (result) => result.product.name.toLowerCase().contains('air'),
+      ),
+      isTrue,
+    );
+    expect(prices, orderedEquals(sortedPrices));
+    expect(MarketRepository.instance.searchProducts('not-a-product'), isEmpty);
+    expect(MarketRepository.instance.searchProducts('  '), isEmpty);
+  });
+
   testWidgets('desktop database initializes its FFI factory before opening', (
     tester,
   ) async {

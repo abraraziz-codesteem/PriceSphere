@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint;
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 
 /// The name and photo of the user.
 class ProfileData {
@@ -30,10 +32,9 @@ class ProfileRepository {
   static final ProfileRepository instance = ProfileRepository._();
 
   static const defaultName = 'Alex Carter';
-  static const _nameKey = 'profile_name_v1';
-  static const _photoKey = 'profile_photo_v1';
-
-  bool _hasCloudName = false;
+  String get _accountSuffix => FirebaseAuth.instance.currentUser?.uid ?? 'local';
+  String get _nameKey => 'profile_name_v1_$_accountSuffix';
+  String get _photoKey => 'profile_photo_v1_$_accountSuffix';
 
   final ValueNotifier<ProfileData> profile = ValueNotifier<ProfileData>(
     const ProfileData(name: defaultName),
@@ -46,9 +47,7 @@ class ProfileRepository {
       final name = prefs.getString(_nameKey);
       final photo64 = prefs.getString(_photoKey);
       profile.value = ProfileData(
-        name: _hasCloudName
-            ? profile.value.name
-            : (name == null || name.trim().isEmpty)
+        name: (name == null || name.trim().isEmpty)
             ? defaultName
             : name,
         photo: photo64 == null ? null : base64Decode(photo64),
@@ -71,9 +70,9 @@ class ProfileRepository {
   }
 
   void setNameFromCloud(String name) {
-    _hasCloudName = true;
     final current = profile.value;
     if (current.name == name) return;
     profile.value = ProfileData(name: name, photo: current.photo);
   }
+
 }

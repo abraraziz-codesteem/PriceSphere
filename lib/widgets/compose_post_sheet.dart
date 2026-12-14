@@ -1,18 +1,23 @@
+import 'dart:typed_data';
+
+import 'package:image_picker/image_picker.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart' hide Thumb;
 
 import '../data/catalog_helpers.dart';
 import '../data/market_data.dart';
 import '../services/market_repository.dart';
 import '../services/settings_store.dart';
+import '../services/drive_service.dart';
 import 'ui_kit.dart';
 
-/// Opens the New post sheet. Returns true if the user posted.
-Future<bool> showComposePostSheet(
+/// Opens the New post sheet. Returns the published post kind, or null.
+Future<String?> showComposePostSheet(
   BuildContext context, {
   CatalogProduct? product,
   String? mall,
 }) async {
-  final posted = await showModalBottomSheet<bool>(
+  final kind = await showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.white,
@@ -21,7 +26,7 @@ Future<bool> showComposePostSheet(
     ),
     builder: (_) => _ComposeSheet(product: product, mall: mall),
   );
-  return posted ?? false;
+  return kind;
 }
 
 class _ComposeSheet extends StatefulWidget {
@@ -41,6 +46,7 @@ class _ComposeSheetState extends State<_ComposeSheet> {
   late String _mall = widget.mall ?? SettingsStore.instance.defaultMall;
   final _message = TextEditingController();
   final _price = TextEditingController();
+  Uint8List? _imageBytes;
   String? _error;
   bool _busy = false;
 
@@ -66,6 +72,56 @@ class _ComposeSheetState extends State<_ComposeSheet> {
         .firstOrNull;
     final price = at?.price ?? cmp.best?.price;
     _price.text = price == null ? '' : price.toStringAsFixed(2);
+  }
+
+  Future<void> _pickDiscussionImage() async {
+    final sourceName = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Choose from gallery'),
+              onTap: () => Navigator.pop(context, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera_outlined),
+              title: const Text('Take a photo'),
+              onTap: () => Navigator.pop(context, 'camera'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (sourceName == null) return;
+    try {
+      final picked = await ImagePicker().pickImage(
+        source: sourceName == 'camera'
+            ? ImageSource.camera
+            : ImageSource.gallery,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        imageQuality: 60,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      if (bytes.lengthInBytes > DriveService.maxSharedImageBytes) {
+        if (mounted) {
+          setState(() => _error = 'Choose an image smaller than 400 KB.');
+        }
+        return;
+      }
+      if (mounted) {
+        setState(() {
+          _imageBytes = bytes;
+          _error = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = 'Could not select image: $error');
+    }
   }
 
   Future<void> _pickProduct() async {
@@ -118,17 +174,36 @@ class _ComposeSheetState extends State<_ComposeSheet> {
       _busy = true;
       _error = null;
     });
+    SharedDriveImage? uploadedImage;
     try {
-      await PostRepository.instance.create(
+      if (FirebaseAuth.instance.currentUser == null) {
+        throw StateError('Sign in to publish a community post.');
+      }
+      uploadedImage = _imageBytes == null
+          ? null
+          : await DriveService.instance.uploadSharedImage(
+              _imageBytes!,
+              fileName:
+                  'community_${DateTime.now().microsecondsSinceEpoch}.jpg',
+            );
+      final published = await PostRepository.instance.create(
         kind: _kind,
         categoryId: _category,
         message: text,
         productId: _kind == 'deal' ? _product?.id : null,
         mall: _kind == 'deal' ? _mall : null,
         price: price,
+        imageId: uploadedImage?.id,
+        imageUrl: uploadedImage?.url,
       );
-      if (mounted) Navigator.of(context).pop(true);
+      uploadedImage = null;
+      if (mounted) {
+        Navigator.of(context).pop(published ? _kind : '${_kind}_local');
+      }
     } catch (e) {
+      if (uploadedImage != null) {
+        await DriveService.instance.deleteSharedImage(uploadedImage.id);
+      }
       if (mounted) {
         setState(() {
           _busy = false;
@@ -255,19 +330,91 @@ class _ComposeSheetState extends State<_ComposeSheet> {
               ),
             ],
             _label('Message'),
-            TextField(
-              controller: _message,
-              maxLines: 3,
-              maxLength: 180,
-              decoration: InputDecoration(
-                hintText: _kind == 'deal'
-                    ? 'Tell people about this deal'
-                    : 'Ask or share something',
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
+            Stack(
+              children: [
+                TextField(
+                  controller: _message,
+                  maxLines: _kind == 'discussion' ? 2 : 3,
+                  maxLength: 180,
+                  textAlign: _kind == 'discussion'
+                      ? TextAlign.start
+                      : TextAlign.start,
+                  textAlignVertical: _kind == 'discussion'
+                      ? TextAlignVertical.center
+                      : TextAlignVertical.top,
+                  decoration: InputDecoration(
+                    hintText: _kind == 'deal'
+                        ? 'Tell people about this deal'
+                        : 'Ask or share something',
+                    counterText: '',
+                    isDense: true,
+                    contentPadding: EdgeInsets.fromLTRB(
+                      _kind == 'discussion' ? 16 : 12,
+                      10,
+                      _kind == 'discussion' ? 48 : 12,
+                      10,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
                 ),
-              ),
+                if (_kind == 'discussion')
+                  Positioned(
+                    right: 4,
+                    bottom: 2,
+                    child: IconButton(
+                      tooltip: _imageBytes == null
+                          ? 'Add product photo'
+                          : 'Change product photo',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 36,
+                        height: 36,
+                      ),
+                      onPressed: _busy ? null : _pickDiscussionImage,
+                      icon: Icon(
+                        _imageBytes == null
+                            ? Icons.add_photo_alternate_outlined
+                            : Icons.image,
+                        color: kGreen,
+                      ),
+                    ),
+                  ),
+              ],
             ),
+            if (_kind == 'discussion' && _imageBytes != null) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: Image.memory(
+                      _imageBytes!,
+                      width: 44,
+                      height: 44,
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'Product photo attached',
+                      style: TextStyle(fontSize: 12, color: kMuted),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Remove photo',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _busy
+                        ? null
+                        : () => setState(() => _imageBytes = null),
+                    icon: const Icon(Icons.close, size: 18),
+                  ),
+                ],
+              ),
+            ],
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
@@ -276,7 +423,35 @@ class _ComposeSheetState extends State<_ComposeSheet> {
                   style: const TextStyle(color: Colors.red, fontSize: 13),
                 ),
               ),
-            GreenButton(label: 'Post', onPressed: _busy ? null : _submit),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: SizedBox(
+                width: 132,
+                height: 44,
+                child: FilledButton(
+                  onPressed: _busy ? null : _submit,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: kGreen,
+                    foregroundColor: Colors.white,
+                    shape: const StadiumBorder(),
+                  ),
+                  child: _busy
+                      ? const SizedBox(
+                          width: 19,
+                          height: 19,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text(
+                          'Post',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                ),
+              ),
+            ),
           ],
         ),
       ),

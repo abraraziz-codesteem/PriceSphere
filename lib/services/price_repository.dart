@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import 'alert_repository.dart';
 import 'app_database.dart';
 import 'receipt_repository.dart';
+import 'shared_price_repository.dart';
 import 'user_data_sync.dart';
 
 /// One purchase price the user saved (manually or from a receipt).
@@ -99,6 +102,7 @@ class PriceRepository extends ChangeNotifier {
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
     await UserDataSync.instance.upsert('entries', entry.toMap());
+    _syncSharedPrices();
     notifyListeners();
     final triggered = await AlertRepository.instance.evaluate(
       item: entry.item,
@@ -114,8 +118,20 @@ class PriceRepository extends ChangeNotifier {
     final db = await AppDatabase.instance.database;
     await db.delete('entries', where: 'id = ?', whereArgs: [id]);
     await UserDataSync.instance.delete('entries', id);
+    _syncSharedPrices();
     notifyListeners();
     await ReceiptRepository.instance.load();
+  }
+
+  void _syncSharedPrices() {
+    unawaited(
+      SharedPriceRepository.instance.syncAll().catchError((
+        Object error,
+        StackTrace stackTrace,
+      ) {
+        debugPrint('Could not update shared purchase prices: $error');
+      }),
+    );
   }
 
   Future<List<CustomItem>> loadItems() async {

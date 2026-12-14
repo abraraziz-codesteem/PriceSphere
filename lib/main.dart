@@ -12,15 +12,18 @@ import 'screens/my_prices_screen.dart';
 import 'screens/profile_screen.dart';
 import 'services/auth_service.dart';
 import 'services/drive_service.dart';
+import 'services/live_price_service.dart';
 import 'services/profile_repository.dart';
 import 'services/receipt_repository.dart';
 import 'services/settings_store.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  await _initializeFirebase();
   await ProfileRepository.instance.load();
   await SettingsStore.instance.load();
+  // Store links saved while checking prices (Spark mode).
+  await LivePriceService.instance.loadSavedLinks();
   // Silently reconnects Google Drive, then uploads waiting receipts.
   unawaited(
     DriveService.instance.restore().then(
@@ -29,6 +32,28 @@ Future<void> main() async {
   );
   debugPrint('Firebase project: ${Firebase.app().options.projectId}');
   runApp(const PriceSphereApp());
+}
+
+Future<void> _initializeFirebase() async {
+  final options = DefaultFirebaseOptions.currentPlatform;
+  try {
+    final existing = Firebase.app();
+    if (existing.options.projectId == options.projectId) return;
+    throw StateError(
+      'Firebase is already initialized for ${existing.options.projectId}, '
+      'expected ${options.projectId}.',
+    );
+  } on FirebaseException catch (error) {
+    if (error.code != 'no-app') rethrow;
+  }
+
+  try {
+    await Firebase.initializeApp(options: options);
+  } on FirebaseException catch (error) {
+    if (error.code != 'duplicate-app') rethrow;
+    final existing = Firebase.app();
+    if (existing.options.projectId != options.projectId) rethrow;
+  }
 }
 
 class PriceSphereApp extends StatelessWidget {

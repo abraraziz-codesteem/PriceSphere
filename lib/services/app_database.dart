@@ -58,7 +58,7 @@ class AppDatabase {
 
     final db = await openDatabase(
       '$dir/pricesphere.db',
-      version: 3,
+      version: 5,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -177,6 +177,26 @@ class AppDatabase {
     int newVersion,
   ) async {
     await _createMarketTables(db);
+    if (oldVersion < 5) {
+      final columns = await db.rawQuery('PRAGMA table_info(posts)');
+      final names = columns.map((column) => column['name'] as String).toSet();
+      if (!names.contains('author_uid')) {
+        await db.execute(
+          "ALTER TABLE posts ADD COLUMN author_uid TEXT NOT NULL DEFAULT ''",
+        );
+      }
+      if (!names.contains('author_name')) {
+        await db.execute(
+          "ALTER TABLE posts ADD COLUMN author_name TEXT NOT NULL DEFAULT ''",
+        );
+      }
+      if (!names.contains('image_id')) {
+        await db.execute('ALTER TABLE posts ADD COLUMN image_id TEXT');
+      }
+      if (!names.contains('image_url')) {
+        await db.execute('ALTER TABLE posts ADD COLUMN image_url TEXT');
+      }
+    }
     if (oldVersion < 2) {
       await _createReceiptAndAlertTables(db);
 
@@ -261,7 +281,11 @@ class AppDatabase {
         price REAL,
         created_at TEXT NOT NULL,
         likes INTEGER NOT NULL DEFAULT 0,
-        liked INTEGER NOT NULL DEFAULT 0
+        liked INTEGER NOT NULL DEFAULT 0,
+        author_uid TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '',
+        image_id TEXT,
+        image_url TEXT
       )
     ''');
     await _createCommunityTables(db);

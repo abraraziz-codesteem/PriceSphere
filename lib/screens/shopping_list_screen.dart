@@ -2,7 +2,10 @@ import 'package:material_ui/material_ui.dart' hide Thumb;
 
 import '../data/market_data.dart';
 import '../services/market_repository.dart';
+import '../services/settings_store.dart';
+import '../widgets/record_purchase_sheet.dart';
 import '../widgets/ui_kit.dart';
+import 'live_search_screen.dart';
 
 class ShoppingListScreen extends StatefulWidget {
   const ShoppingListScreen({super.key});
@@ -159,9 +162,50 @@ class _ItemRow extends StatelessWidget {
                           : 'Best ${money(best.price!)} at ${best.mall}',
                       style: const TextStyle(color: kMuted, fontSize: 12),
                     ),
+                    TextButton.icon(
+                      onPressed: () async {
+                        final saved = await showRecordPurchaseSheet(
+                          context,
+                          itemName: product?.name ?? item.name,
+                        );
+                        if (!saved || !context.mounted) return;
+                        if (!item.checked) {
+                          await ShoppingRepository.instance.toggle(item.id);
+                        }
+                        if (context.mounted) {
+                          final shared =
+                              SettingsStore.instance.sharePurchaseHistory;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                shared
+                                    ? 'Purchase saved to your history and shared price comparisons.'
+                                    : 'Purchase saved to your private history.',
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      icon: const Icon(Icons.receipt_long_outlined, size: 17),
+                      label: const Text('Record purchase'),
+                    ),
                   ],
                 ),
               ),
+              if (product == null)
+                IconButton(
+                  tooltip: 'Compare community purchase prices',
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => LiveSearchScreen(initialQuery: item.name),
+                    ),
+                  ),
+                  icon: const Icon(Icons.groups_outlined, color: kGreen),
+                ),
               IconButton(
                 visualDensity: VisualDensity.compact,
                 onPressed: () => repo.setQuantity(item.id, item.quantity - 1),

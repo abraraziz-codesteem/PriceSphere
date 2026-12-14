@@ -1,15 +1,21 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart' hide Thumb;
 
 import '../data/catalog_helpers.dart';
 import '../services/community_repository.dart';
+import '../services/drive_service.dart';
+import '../services/shared_media_repository.dart';
 import '../data/market_data.dart';
 import '../services/market_repository.dart';
+import '../services/messaging_repository.dart';
 import '../services/profile_repository.dart';
 import '../widgets/compose_post_sheet.dart';
 import '../widgets/ui_kit.dart';
+import 'messages_screen.dart';
+import 'community_followers_screen.dart';
 
 class _Post {
   const _Post({
@@ -28,6 +34,9 @@ class _Post {
     this.mine = false,
     this.liked = false,
     this.followed = false,
+    this.authorUid = '',
+    this.imageId,
+    this.imageUrl,
   });
 
   final String id;
@@ -45,6 +54,56 @@ class _Post {
   final bool mine;
   final bool liked;
   final bool followed;
+  final String authorUid;
+  final String? imageId;
+  final String? imageUrl;
+}
+
+class _CommunityPostImage extends StatelessWidget {
+  const _CommunityPostImage(this.imageId, this.imageUrl);
+
+  final String imageId;
+  final String imageUrl;
+
+  @override
+  Widget build(BuildContext context) {
+    if (imageUrl.isEmpty && imageId.startsWith('-')) {
+      return FutureBuilder(
+        future: SharedMediaRepository.instance.loadImage(imageId),
+        builder: (context, snapshot) {
+          final bytes = snapshot.data;
+          return bytes == null
+              ? _unavailableImage()
+              : _frame(Image.memory(bytes, fit: BoxFit.cover));
+        },
+      );
+    }
+    final url = imageUrl.isEmpty
+        ? DriveService.sharedImageUrl(imageId)
+        : imageUrl;
+    return _frame(
+      Image.network(
+        url,
+        fit: BoxFit.cover,
+        errorBuilder: (context, error, stackTrace) => _unavailableImage(),
+      ),
+    );
+  }
+
+  Widget _frame(Widget child) => ClipRRect(
+    borderRadius: BorderRadius.circular(12),
+    child: SizedBox(height: 220, width: double.infinity, child: child),
+  );
+
+  Widget _unavailableImage() => Container(
+    height: 100,
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: const Color(0xFFF0F1EE),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: const Text('Image is unavailable'),
+  );
 }
 
 class CommunityScreen extends StatefulWidget {
@@ -55,9 +114,9 @@ class CommunityScreen extends StatefulWidget {
 }
 
 class _CommunityScreenState extends State<CommunityScreen> {
-  static const _tabs = ['Deals', 'Discussions', 'Following'];
+  static const _tabs = ['Deals', 'Discussions', 'Following', 'Followers'];
 
-  // Sample posts from other people (there is no server yet).
+  // Bundled example posts remain visible alongside live community posts.
   static const _seed = <_Post>[
     _Post(
       id: 'emma-headphones',
@@ -144,6 +203,9 @@ class _CommunityScreenState extends State<CommunityScreen> {
   final Set<String> _liked = {'emma-headphones'};
   final Set<String> _saved = {};
   final Set<String> _following = {};
+  final Set<String> _followers = {};
+  StreamSubscription<Set<String>>? _followingSubscription;
+  StreamSubscription<Set<String>>? _followersSubscription;
 
   @override
   void initState() {
@@ -151,53 +213,62 @@ class _CommunityScreenState extends State<CommunityScreen> {
     ProfileRepository.instance.load();
     _repo.load();
     MarketRepository.instance.load();
-    _community.addListener(_onCommunityChanged);
-    _loadFollowing();
+    _followingSubscription = _community.watchFollowingUids().listen((uids) {
+      if (mounted) {
+        setState(
+          () => _following
+            ..clear()
+            ..addAll(uids),
+        );
+      }
+    }, onError: (Object error) => debugPrint('Could not load follows: $error'));
+    _followersSubscription = _community.watchFollowerUids().listen(
+      (uids) {
+        if (mounted) {
+          setState(
+            () => _followers
+              ..clear()
+              ..addAll(uids),
+          );
+        }
+      },
+      onError: (Object error) => debugPrint('Could not load followers: $error'),
+    );
   }
 
   @override
   void dispose() {
-    _community.removeListener(_onCommunityChanged);
+    _followingSubscription?.cancel();
+    _followersSubscription?.cancel();
     super.dispose();
   }
 
-  void _onCommunityChanged() {
-    unawaited(_loadFollowing());
-  }
-
-  Future<void> _loadFollowing() async {
-    try {
-      final names = await CommunityRepository.instance.loadFollowing();
-      if (!mounted) return;
-      setState(() {
-        _following
-          ..clear()
-          ..addAll(names);
-      });
-    } catch (e) {
-      debugPrint('Could not load follows: $e');
-    }
-  }
-
-  Future<void> _toggleFollow(String name) async {
-    final follow = !_following.contains(name);
+  Future<void> _toggleFollow(String uid, String name) async {
+    final follow = !_following.contains(uid);
     setState(() {
       if (follow) {
-        _following.add(name);
+        _following.add(uid);
       } else {
-        _following.remove(name);
+        _following.remove(uid);
       }
     });
     try {
-      await CommunityRepository.instance.setFollowing(name, follow);
+      await CommunityRepository.instance.setFollowingUser(
+        targetUid: uid,
+        targetName: name,
+        follow: follow,
+      );
     } catch (e) {
       debugPrint('Saving follow failed: $e');
+      if (mounted) {
+        setState(() => follow ? _following.remove(uid) : _following.add(uid));
+      }
     }
   }
 
   _Post _fromUser(UserPost p) => _Post(
     id: p.id,
-    name: 'You',
+    name: p.authorName.isEmpty ? 'You' : p.authorName,
     time: timeAgo(p.createdAt),
     message: p.message,
     kind: p.kind,
@@ -207,22 +278,36 @@ class _CommunityScreenState extends State<CommunityScreen> {
     price: p.price,
     likes: p.likes,
     comments: 0,
-    mine: true,
+    mine:
+        p.authorUid.isNotEmpty &&
+        p.authorUid == FirebaseAuth.instance.currentUser?.uid,
     liked: p.liked,
     followed: true,
+    authorUid: p.authorUid,
+    imageId: p.imageId,
+    imageUrl: p.imageUrl,
   );
 
   List<_Post> get _visible {
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
+    final visiblePosts = <String, UserPost>{
+      for (final p in _repo.communityPosts) p.id: p,
+      if (currentUid != null)
+        for (final p in _repo.posts)
+          if (p.authorUid == currentUid) p.id: p,
+    };
     Iterable<_Post> list = [
-      for (final p in _repo.posts) _fromUser(p),
+      for (final p in visiblePosts.values) _fromUser(p),
       ..._seed,
     ];
     if (_tab == 0) {
       list = list.where((p) => p.kind == 'deal');
     } else if (_tab == 1) {
       list = list.where((p) => p.kind == 'discussion');
+    } else if (_tab == 2) {
+      list = list.where((p) => _following.contains(p.authorUid));
     } else {
-      list = list.where((p) => !p.mine && _following.contains(p.name));
+      list = list.where((p) => _followers.contains(p.authorUid));
     }
     if (_category != 'all') list = list.where((p) => p.categoryId == _category);
     return list.toList();
@@ -230,9 +315,10 @@ class _CommunityScreenState extends State<CommunityScreen> {
 
   Future<void> _compose() async {
     final messenger = ScaffoldMessenger.of(context);
-    final posted = await showComposePostSheet(context);
-    if (!posted || !mounted) return;
-    final kind = _repo.posts.isEmpty ? 'discussion' : _repo.posts.first.kind;
+    final result = await showComposePostSheet(context);
+    if (result == null || !mounted) return;
+    final savedLocally = result.endsWith('_local');
+    final kind = savedLocally ? result.substring(0, result.length - 6) : result;
     setState(() {
       _category = 'all';
       _tab = kind == 'deal' ? 0 : 1;
@@ -240,7 +326,9 @@ class _CommunityScreenState extends State<CommunityScreen> {
     messenger.showSnackBar(
       SnackBar(
         content: Text(
-          'Posted. You can find it in ${kind == 'deal' ? 'Deals' : 'Discussions'}.',
+          savedLocally
+              ? 'Saved on this device. Other users will see it after Firestore rules allow publishing.'
+              : 'Posted. You can find it in ${kind == 'deal' ? 'Deals' : 'Discussions'}.',
         ),
       ),
     );
@@ -250,6 +338,37 @@ class _CommunityScreenState extends State<CommunityScreen> {
   Widget build(BuildContext context) {
     return ScreenFrame(
       title: 'Community',
+      trailingWidth: 104,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: 'Followers and following',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => const CommunityFollowersScreen(),
+              ),
+            ),
+            icon: const Icon(Icons.people_alt_outlined, color: kGreen),
+          ),
+          StreamBuilder<int>(
+            stream: MessagingRepository.instance.watchUnreadCount(),
+            initialData: 0,
+            builder: (context, snapshot) {
+              final unread = snapshot.data ?? 0;
+              return IconButton(
+                tooltip: unread > 0 ? 'Messages ($unread unread)' : 'Messages',
+                onPressed: _openMessages,
+                icon: Badge(
+                  isLabelVisible: unread > 0,
+                  label: Text(unread > 99 ? '99+' : '$unread'),
+                  child: const Icon(Icons.forum_outlined, color: kGreen),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
       fab: FloatingActionButton(
         onPressed: _compose,
         backgroundColor: kGreen,
@@ -401,6 +520,10 @@ class _CommunityScreenState extends State<CommunityScreen> {
     }
   }
 
+  Future<void> _openMessages() =>
+      Navigator.of(context)
+          .push(MaterialPageRoute(builder: (_) => const MessagesScreen()));
+
   Widget _avatar(_Post post) {
     if (post.mine) {
       return ValueListenableBuilder<ProfileData>(
@@ -429,8 +552,8 @@ class _CommunityScreenState extends State<CommunityScreen> {
     final color = post.mine ? kGreen : const Color(0xFFE7ECEF);
     final initial = profile?.initial ?? post.name[0].toUpperCase();
     final key = ValueKey('community-avatar-${post.id}');
-    final photo = profile?.photo;
-    final image = photo == null
+    final avatarBytes = profile?.photo;
+    final image = avatarBytes == null
         ? Image.asset(
             asset,
             key: key,
@@ -440,7 +563,7 @@ class _CommunityScreenState extends State<CommunityScreen> {
             errorBuilder: (_, _, _) => _avatarFallback(initial, color),
           )
         : Image.memory(
-            photo,
+            avatarBytes,
             key: key,
             width: 32,
             height: 32,
@@ -462,10 +585,6 @@ class _CommunityScreenState extends State<CommunityScreen> {
   );
 
   Widget _card(_Post p) {
-    final liked = p.mine ? p.liked : _liked.contains(p.id);
-    final likes = p.mine
-        ? p.likes
-        : p.likes + (liked == p.liked ? 0 : (liked ? 1 : -1));
     final saved = _saved.contains(p.id);
     final cat = Cats.byId(p.categoryId);
 
@@ -484,7 +603,8 @@ class _CommunityScreenState extends State<CommunityScreen> {
                   children: [
                     Row(
                       children: [
-                        Expanded(
+                        Flexible(
+                          fit: FlexFit.loose,
                           child: Text(
                             p.name,
                             maxLines: 1,
@@ -496,6 +616,22 @@ class _CommunityScreenState extends State<CommunityScreen> {
                             ),
                           ),
                         ),
+                        if (p.authorUid.isNotEmpty && !p.mine) ...[
+                          const SizedBox(width: 4),
+                          InkWell(
+                            onTap: () => _toggleFollow(p.authorUid, p.name),
+                            child: Text(
+                              _following.contains(p.authorUid)
+                                  ? 'Following'
+                                  : 'Follow',
+                              style: const TextStyle(
+                                color: kGreen,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
                         if (cat != null) ...[
                           const SizedBox(width: 8),
                           Pill(cat.name, bg: cat.bg, fg: cat.fg),
@@ -510,16 +646,14 @@ class _CommunityScreenState extends State<CommunityScreen> {
                           p.time,
                           style: const TextStyle(color: kMuted, fontSize: 11),
                         ),
-                        if (!p.mine)
+                        if (p.authorUid.isNotEmpty && !p.mine)
                           InkWell(
-                            onTap: () => _toggleFollow(p.name),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
+                            onTap: () => _messageAuthor(p),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 2),
                               child: Text(
-                                _following.contains(p.name)
-                                    ? 'Following'
-                                    : 'Follow',
-                                style: const TextStyle(
+                                'Message',
+                                style: TextStyle(
                                   color: kGreen,
                                   fontSize: 12,
                                   fontWeight: FontWeight.w800,
@@ -548,6 +682,10 @@ class _CommunityScreenState extends State<CommunityScreen> {
               height: 1.25,
             ),
           ),
+          if (p.imageId != null) ...[
+            const SizedBox(height: 8),
+            _CommunityPostImage(p.imageId!, p.imageUrl ?? ''),
+          ],
           if (p.productId != null && kProductById[p.productId] != null) ...[
             const SizedBox(height: 9),
             _productBlock(p, kProductById[p.productId]!),
@@ -555,22 +693,7 @@ class _CommunityScreenState extends State<CommunityScreen> {
           const SizedBox(height: 5),
           Row(
             children: [
-              _action(
-                liked ? Icons.favorite : Icons.favorite_border,
-                liked ? const Color(0xFFFF4656) : kInk,
-                '$likes',
-                () {
-                  if (p.mine) {
-                    _repo.toggleLike(
-                      _repo.posts.firstWhere((u) => u.id == p.id),
-                    );
-                  } else {
-                    setState(
-                      () => liked ? _liked.remove(p.id) : _liked.add(p.id),
-                    );
-                  }
-                },
-              ),
+              _likeAction(p),
               const SizedBox(width: 18),
               CommunityCommentCount(
                 postId: p.id,
@@ -610,6 +733,70 @@ class _CommunityScreenState extends State<CommunityScreen> {
         ],
       ),
     );
+  }
+
+  Widget _likeAction(_Post post) {
+    if (post.authorUid.isEmpty) {
+      final liked = _liked.contains(post.id);
+      final likes = post.likes + (liked == post.liked ? 0 : (liked ? 1 : -1));
+      return _action(
+        liked ? Icons.favorite : Icons.favorite_border,
+        liked ? const Color(0xFFFF4656) : kInk,
+        '$likes',
+        () => setState(() {
+          if (liked) {
+            _liked.remove(post.id);
+          } else {
+            _liked.add(post.id);
+          }
+        }),
+      );
+    }
+
+    return StreamBuilder<bool>(
+      stream: _repo.watchLiked(post.id),
+      initialData: false,
+      builder: (context, snapshot) {
+        final liked = snapshot.data ?? false;
+        final messenger = ScaffoldMessenger.of(context);
+        return _action(
+          liked ? Icons.favorite : Icons.favorite_border,
+          liked ? const Color(0xFFFF4656) : kInk,
+          '${post.likes}',
+          () => _repo.toggleLike(post.id).catchError((Object error) {
+            if (mounted) {
+              messenger.showSnackBar(
+                SnackBar(content: Text('Could not update like: $error')),
+              );
+            }
+          }),
+        );
+      },
+    );
+  }
+
+  Future<void> _messageAuthor(_Post post) async {
+    try {
+      final peer = await MessagingRepository.instance.getProfile(
+        post.authorUid,
+      );
+      if (peer == null || !mounted) return;
+      final conversationId = await MessagingRepository.instance
+          .getOrCreateConversation(peer.uid);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) =>
+              ChatScreen(conversationId: conversationId, peer: peer),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not open chat: $error')));
+      }
+    }
   }
 
   Widget _productBlock(_Post p, CatalogProduct product) {

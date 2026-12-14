@@ -46,3 +46,9 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Firebase / Node backend
+.firebase/
+functions/node_modules/
+functions/.env*
+functions/*.log

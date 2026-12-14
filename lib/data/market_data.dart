@@ -6,6 +6,21 @@ const kMalls = ['Amazon', 'Walmart', 'Best Buy', 'Target'];
 String mallLogo(String mall) =>
     'assets/logos/${mall.toLowerCase().replaceAll(' ', '')}.png';
 
+/// Public search pages used by the price scraper (Cloud Function) and by the
+/// "Search this store" fallback in the app.
+const kMallSearchUrls = <String, String>{
+  'Amazon': 'https://www.amazon.com/s?k=',
+  'Walmart': 'https://www.walmart.com/search?q=',
+  'Best Buy': 'https://www.bestbuy.com/site/searchpage.jsp?st=',
+  'Target': 'https://www.target.com/s?searchTerm=',
+};
+
+/// The store's search page for [query] (e.g. "Milk 1L").
+Uri mallSearchUri(String mall, String query) => Uri.parse(
+  '${kMallSearchUrls[mall] ?? kMallSearchUrls['Amazon']!}'
+  '${Uri.encodeQueryComponent(query)}',
+);
+
 class MarketCategory {
   const MarketCategory(
     this.id,
@@ -112,6 +127,8 @@ class CatalogProduct {
     this.icon,
     this.seed, {
     this.image,
+    this.searchQuery,
+    this.ignoreWords = const [],
   });
 
   final String id;
@@ -122,6 +139,15 @@ class CatalogProduct {
   /// SAMPLE starting price per mall, in [kMalls] order. null = not sold there.
   final List<double?> seed;
   final String? image;
+
+  /// Text sent to the price scraper (Cloud Function). Defaults to [name].
+  final String? searchQuery;
+
+  /// Extra words the scraper should skip when matching a store result title.
+  final List<String> ignoreWords;
+
+  /// Query used to look this product up in the stores.
+  String get scraperQuery => searchQuery ?? name;
 
   MarketCategory? get category => Cats.byId(categoryId);
   String get topCategoryId => category?.topId ?? categoryId;
@@ -136,6 +162,8 @@ const kProducts = <CatalogProduct>[
     Icons.headphones_outlined,
     [349.99, 358.00, 359.99, 369.99],
     image: 'assets/images/headphones.png',
+    searchQuery: 'Sony WH-1000XM5',
+    ignoreWords: ['headphone', 'wireless', 'noise', 'cancelling', 'canceling'],
   ),
   CatalogProduct(
     'airpods-pro',
@@ -150,6 +178,8 @@ const kProducts = <CatalogProduct>[
     'electronics',
     Icons.tv_outlined,
     [449.99, 438.00, 459.99, 469.99],
+    searchQuery: 'Samsung 55 inch 4K TV',
+    ignoreWords: ['tv', 'inch', 'smart', 'uhd'],
   ),
   CatalogProduct(
     'iphone-15',
@@ -164,6 +194,8 @@ const kProducts = <CatalogProduct>[
     'electronics',
     Icons.mouse_outlined,
     [89.99, 99.99, 99.99, 97.99],
+    searchQuery: 'Logitech MX Master 3S',
+    ignoreWords: ['mouse', 'wireless'],
   ),
   CatalogProduct(
     'jbl-flip-6',
@@ -180,13 +212,19 @@ const kProducts = <CatalogProduct>[
     Icons.local_drink_outlined,
     [1.95, 1.89, null, 1.99],
     image: 'assets/images/milk.png',
+    searchQuery: 'whole milk 1 liter',
+    ignoreWords: ['milk', 'liter', 'litre', '1l'],
   ),
-  CatalogProduct('eggs-12', 'Eggs (12)', 'groceries', Icons.egg_outlined, [
-    3.49,
-    3.29,
-    null,
-    3.59,
-  ], image: 'assets/images/eggs.png'),
+  CatalogProduct(
+    'eggs-12',
+    'Eggs (12)',
+    'groceries',
+    Icons.egg_outlined,
+    [3.49, 3.29, null, 3.59],
+    image: 'assets/images/eggs.png',
+    searchQuery: 'large eggs 12 count',
+    ignoreWords: ['egg', 'count', 'large'],
+  ),
   CatalogProduct(
     'rice-5kg',
     'Rice 5kg',
@@ -194,6 +232,8 @@ const kProducts = <CatalogProduct>[
     Icons.rice_bowl_outlined,
     [6.99, 6.49, null, 7.29],
     image: 'assets/images/rice.png',
+    searchQuery: 'white rice 5 kg bag',
+    ignoreWords: ['rice', 'kg', 'white', 'bag'],
   ),
   CatalogProduct(
     'bread-600g',
@@ -201,6 +241,8 @@ const kProducts = <CatalogProduct>[
     'groceries',
     Icons.bakery_dining_outlined,
     [2.49, 2.29, null, 2.39],
+    searchQuery: 'sliced bread 600g',
+    ignoreWords: ['bread', 'sliced', '600g'],
   ),
   CatalogProduct(
     'bananas-1kg',
@@ -208,6 +250,8 @@ const kProducts = <CatalogProduct>[
     'groceries',
     Icons.eco_outlined,
     [1.09, 0.89, null, 0.99],
+    searchQuery: 'bananas 1 kg',
+    ignoreWords: ['banana', 'kg'],
   ),
   CatalogProduct(
     'olive-oil-1l',
@@ -215,6 +259,8 @@ const kProducts = <CatalogProduct>[
     'groceries',
     Icons.water_drop_outlined,
     [9.99, 8.97, null, 10.49],
+    searchQuery: 'extra virgin olive oil 1L',
+    ignoreWords: ['olive', 'oil', 'extra', 'virgin'],
   ),
   // Fashion
   CatalogProduct(

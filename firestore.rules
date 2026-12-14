@@ -2,12 +2,437 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    function ownsUserData(userId) {
-      return request.auth != null && request.auth.uid == userId;
+    function signedIn() {
+      return request.auth != null;
     }
 
-    function validCommunityComment(postId, commentId) {
-      return request.auth != null
+    function ownsUserData(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    function validPublicProfile(userId) {
+      return request.resource.data.keys().hasAll([
+          'displayName',
+          'nameLower',
+          'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'displayName',
+          'nameLower',
+          'updatedAt'
+        ])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() > 0
+        && request.resource.data.displayName.size() <= 60
+        && request.resource.data.nameLower is string
+        && request.resource.data.nameLower.size() > 0
+        && request.resource.data.nameLower.size() <= 60
+        && request.resource.data.updatedAt is timestamp;
+    }
+
+    function hasPublicProfile(userId) {
+      return exists(
+        /databases/$(database)/documents/public_profiles/$(userId)
+      );
+    }
+
+    function validConversation() {
+      return request.resource.data.keys().hasAll([
+          'participants',
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'lastSenderUid',
+          'unreadCounts',
+          'hiddenFor',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'participants',
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'lastSenderUid',
+          'unreadCounts',
+          'hiddenFor',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.participants is list
+        && request.resource.data.participants.size() == 2
+        && request.resource.data.participants[0] is string
+        && request.resource.data.participants[1] is string
+        && request.resource.data.participants[0]
+          != request.resource.data.participants[1]
+        && request.resource.data.participants.hasAny([request.auth.uid])
+        && (request.resource.data.participants[0] == request.auth.uid
+          ? hasPublicProfile(request.resource.data.participants[1])
+          : hasPublicProfile(request.resource.data.participants[0]))
+        && request.resource.data.lastMessage == ''
+        && request.resource.data.lastMessageId == ''
+        && request.resource.data.lastMessageAt is timestamp
+        && request.resource.data.lastSenderUid == ''
+        && request.resource.data.unreadCounts is map
+        && request.resource.data.unreadCounts.keys().hasAll(
+          request.resource.data.participants
+        )
+        && request.resource.data.unreadCounts.keys().hasOnly(
+          request.resource.data.participants
+        )
+        && request.resource.data.unreadCounts[request.resource.data.participants[0]] == 0
+        && request.resource.data.unreadCounts[request.resource.data.participants[1]] == 0
+        && request.resource.data.hiddenFor is list
+        && request.resource.data.hiddenFor.size() == 0
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+
+    function isConversationMember(conversationId) {
+      return signedIn()
+        && get(
+          /databases/$(database)/documents/conversations/$(conversationId)
+        ).data.participants.hasAny([request.auth.uid]);
+    }
+
+    function validConversationUpdate(conversationId) {
+      return request.resource.data.keys().hasAll([
+          'participants',
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'lastSenderUid',
+          'unreadCounts',
+          'hiddenFor',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'participants',
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'lastSenderUid',
+          'unreadCounts',
+          'hiddenFor',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'lastMessage',
+          'lastMessageId',
+          'lastMessageAt',
+          'lastSenderUid',
+          'unreadCounts',
+          'hiddenFor',
+          'updatedAt'
+        ])
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.lastMessage is string
+        && request.resource.data.lastMessage.size() <= 2000
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.lastMessageAt is timestamp
+        && request.resource.data.unreadCounts is map
+        && request.resource.data.unreadCounts.keys().hasAll(resource.data.participants)
+        && request.resource.data.unreadCounts.keys().hasOnly(resource.data.participants)
+        && request.resource.data.hiddenFor is list
+        && request.resource.data.hiddenFor.size() <= 2
+        && request.resource.data.hiddenFor.hasOnly(resource.data.participants)
+        && request.resource.data.unreadCounts[request.auth.uid]
+          == resource.data.get('unreadCounts', {}).get(request.auth.uid, 0)
+        && request.resource.data.lastMessageId is string
+        && request.resource.data.lastSenderUid == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/conversations/$(conversationId)
+            /messages/$(request.resource.data.lastMessageId)
+        ).data.text == request.resource.data.lastMessage
+        && getAfter(
+          /databases/$(database)/documents/conversations/$(conversationId)
+            /messages/$(request.resource.data.lastMessageId)
+        ).data.senderUid == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/conversations/$(conversationId)
+            /messages/$(request.resource.data.lastMessageId)
+        ).data.createdAt == request.resource.data.lastMessageAt
+        && request.resource.data.unreadCounts[resource.data.participants[0] == request.auth.uid
+          ? resource.data.participants[1] : resource.data.participants[0]]
+          == resource.data.get('unreadCounts', {}).get(
+            resource.data.participants[0] == request.auth.uid
+              ? resource.data.participants[1] : resource.data.participants[0], 0
+          ) + 1;
+    }
+
+    function validConversationReadUpdate() {
+      let otherUid = resource.data.participants[0] == request.auth.uid
+        ? resource.data.participants[1] : resource.data.participants[0];
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['unreadCounts'])
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.unreadCounts is map
+        && request.resource.data.unreadCounts.keys().hasAll(resource.data.participants)
+        && request.resource.data.unreadCounts.keys().hasOnly(resource.data.participants)
+        && request.resource.data.unreadCounts[request.auth.uid] == 0
+        && request.resource.data.unreadCounts[otherUid]
+          == resource.data.get('unreadCounts', {}).get(otherUid, 0);
+    }
+
+    function validConversationHideUpdate() {
+      let otherUid = resource.data.participants[0] == request.auth.uid
+        ? resource.data.participants[1] : resource.data.participants[0];
+      let oldHidden = resource.data.get('hiddenFor', []);
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['hiddenFor'])
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.hiddenFor is list
+        && request.resource.data.hiddenFor.size() <= 2
+        && request.resource.data.hiddenFor.hasOnly(resource.data.participants)
+        && request.resource.data.hiddenFor.hasAny([request.auth.uid])
+          != oldHidden.hasAny([request.auth.uid])
+        && request.resource.data.hiddenFor.hasAny([otherUid])
+          == oldHidden.hasAny([otherUid]);
+    }
+
+    function validConversationRepair(conversationId) {
+      let participants = resource.data.participants;
+      let firstUid = participants[0];
+      let secondUid = participants[1];
+      let messagePath = /databases/$(database)/documents/conversations/$(conversationId)
+        /messages/$(request.resource.data.lastMessageId);
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly([
+            'lastMessage', 'lastMessageId', 'lastMessageAt',
+            'lastSenderUid', 'unreadCounts', 'updatedAt'
+          ])
+        && request.resource.data.participants == participants
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.unreadCounts is map
+        && request.resource.data.unreadCounts.keys().hasAll(participants)
+        && request.resource.data.unreadCounts.keys().hasOnly(participants)
+        && request.resource.data.unreadCounts[firstUid]
+          == resource.data.get('unreadCounts', {}).get(firstUid, 0)
+        && request.resource.data.unreadCounts[secondUid]
+          == resource.data.get('unreadCounts', {}).get(secondUid, 0)
+        && (request.resource.data.lastMessageId == ''
+          ? request.resource.data.lastMessage == ''
+            && request.resource.data.lastSenderUid == ''
+            && request.resource.data.lastMessageAt == request.time
+          : getAfter(messagePath).data.text == request.resource.data.lastMessage
+            && getAfter(messagePath).data.senderUid in participants
+            && getAfter(messagePath).data.senderUid
+              == request.resource.data.lastSenderUid
+            && getAfter(messagePath).data.createdAt
+              == request.resource.data.lastMessageAt);
+    }
+
+    function validMessage() {
+      return request.resource.data.keys().hasAll([
+          'senderUid',
+          'text',
+          'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'senderUid',
+          'text',
+          'createdAt',
+          'imageId',
+          'imageUrl'
+        ])
+        && request.resource.data.senderUid == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 2000
+        && (request.resource.data.text.size() > 0
+          || ('imageId' in request.resource.data
+            && request.resource.data.imageId is string
+            && request.resource.data.imageId.size() > 0))
+        && (!('imageId' in request.resource.data)
+          || (request.resource.data.imageId is string
+            && request.resource.data.imageId.size() <= 128))
+        && (!('imageUrl' in request.resource.data)
+          || (request.resource.data.imageUrl is string
+            && request.resource.data.imageUrl.size() <= 2048
+            && 'imageId' in request.resource.data))
+        && request.resource.data.createdAt is timestamp;
+    }
+
+    function sharingEnabled(userId) {
+      return get(
+        /databases/$(database)/documents/users/$(userId)
+      ).data.sharePurchaseHistory == true;
+    }
+
+    function validSharedPrice() {
+      return request.resource.data.keys().hasAll([
+          'ownerUid',
+          'productId',
+          'productName',
+          'productNameLower',
+          'price',
+          'store',
+          'purchasedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'ownerUid',
+          'productId',
+          'productName',
+          'productNameLower',
+          'price',
+          'store',
+          'purchasedAt'
+        ])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.productId is string
+        && request.resource.data.productId.size() > 0
+        && request.resource.data.productId.size() <= 100
+        && request.resource.data.productName is string
+        && request.resource.data.productName.size() > 0
+        && request.resource.data.productName.size() <= 120
+        && request.resource.data.productNameLower is string
+        && request.resource.data.productNameLower.size() > 0
+        && request.resource.data.productNameLower.size() <= 120
+        && request.resource.data.price is number
+        && request.resource.data.price > 0
+        && request.resource.data.price <= 10000000
+        && request.resource.data.store is string
+        && request.resource.data.store.size() > 0
+        && request.resource.data.store.size() <= 80
+        && request.resource.data.purchasedAt is timestamp
+        && sharingEnabled(request.auth.uid);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /public_profiles/{userId} {
+      allow read: if signedIn();
+      allow create, update: if ownsUserData(userId)
+        && validPublicProfile(userId);
+      allow delete: if ownsUserData(userId);
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if signedIn()
+        && (!exists(
+          /databases/$(database)/documents/conversations/$(conversationId)
+        ) || resource.data.participants.hasAny([request.auth.uid]));
+      allow list: if signedIn()
+        && resource.data.participants.hasAny([request.auth.uid]);
+      allow create: if signedIn() && validConversation();
+      allow update: if isConversationMember(conversationId)
+        && (validConversationUpdate(conversationId)
+          || validConversationReadUpdate()
+          || validConversationHideUpdate()
+          || validConversationRepair(conversationId));
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if isConversationMember(conversationId);
+        allow create: if isConversationMember(conversationId)
+          && validMessage();
+        allow update: if false;
+        allow delete: if isConversationMember(conversationId)
+          && resource.data.senderUid == request.auth.uid;
+      }
+    }
+
+    match /shared_prices/{priceId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && validSharedPrice();
+      allow delete: if signedIn()
+        && resource.data.ownerUid == request.auth.uid;
+    }
+
+    function communityPostPath(postId) {
+      return /databases/$(database)/documents/community_posts/$(postId);
+    }
+
+    function communityLikePath(postId, userId) {
+      return /databases/$(database)/documents/community_posts/$(postId)
+        /likes/$(userId);
+    }
+
+    function validCommunityPostLikeUpdate(postId) {
+      let likePath = communityLikePath(postId, request.auth.uid);
+      return signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['likes'])
+        && request.resource.data.likes is int
+        && request.resource.data.likes >= 0
+        && ((request.resource.data.likes == resource.data.likes + 1
+              && !exists(likePath)
+              && existsAfter(likePath)
+              && getAfter(likePath).data.userUid == request.auth.uid)
+          || (request.resource.data.likes == resource.data.likes - 1
+              && exists(likePath)
+              && !existsAfter(likePath)
+              && get(likePath).data.userUid == request.auth.uid));
+    }
+
+    function validCommunityLikeCreate(postId, userId) {
+      let postPath = communityPostPath(postId);
+      return ownsUserData(userId)
+        && request.resource.data.keys().hasAll(['userUid', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['userUid', 'createdAt'])
+        && request.resource.data.userUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && getAfter(postPath).data.likes == get(postPath).data.likes + 1;
+    }
+
+    function validCommunityLikeDelete(postId, userId) {
+      let postPath = communityPostPath(postId);
+      return ownsUserData(userId)
+        && resource.data.userUid == request.auth.uid
+        && getAfter(postPath).data.likes == get(postPath).data.likes - 1;
+    }
+
+    match /community_posts/{postId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasAll([
+          'authorUid', 'authorName', 'kind', 'categoryId', 'message',
+          'productId', 'mall', 'price', 'likes', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'authorUid', 'authorName', 'kind', 'categoryId', 'message',
+          'productId', 'mall', 'price', 'likes', 'createdAt', 'imageId',
+          'imageUrl'
+        ])
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() > 0
+        && request.resource.data.authorName.size() <= 60
+        && request.resource.data.kind in ['deal', 'discussion']
+        && request.resource.data.categoryId is string
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 3
+        && request.resource.data.message.size() <= 1000
+        && request.resource.data.likes == 0
+        && (!('imageId' in request.resource.data)
+          || (request.resource.data.imageId is string
+            && request.resource.data.imageId.size() <= 128
+            && request.resource.data.kind == 'discussion'))
+        && (!('imageUrl' in request.resource.data)
+          || (request.resource.data.imageUrl is string
+            && request.resource.data.imageUrl.size() <= 2048
+            && 'imageId' in request.resource.data
+            && request.resource.data.kind == 'discussion'))
+        && request.resource.data.createdAt is timestamp;
+      allow update: if validCommunityPostLikeUpdate(postId);
+      allow delete: if signedIn()
+        && resource.data.authorUid == request.auth.uid;
+
+      match /likes/{userId} {
+        allow get: if ownsUserData(userId);
+        allow list: if false;
+        allow create: if validCommunityLikeCreate(postId, userId);
+        allow update: if false;
+        allow delete: if validCommunityLikeDelete(postId, userId);
+      }
+    }
+
+    match /community_posts/{postId}/comments/{commentId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
         && request.resource.data.keys().hasAll([
           'id',
           'post_id',
@@ -34,22 +459,47 @@ service cloud.firestore {
         && request.resource.data.text.size() > 0
         && request.resource.data.text.size() <= 500
         && request.resource.data.created_at is timestamp;
-    }
-
-    match /{document=**} {
-      allow read, write: if false;
-    }
-
-    match /community_posts/{postId}/comments/{commentId} {
-      allow read: if request.auth != null;
-      allow create: if validCommunityComment(postId, commentId);
       allow update: if false;
-      allow delete: if request.auth != null
+      allow delete: if signedIn()
         && resource.data.author_uid == request.auth.uid;
     }
 
+    match /user_follows/{followId} {
+      allow read: if signedIn()
+        && (resource.data.followerUid == request.auth.uid
+          || resource.data.followedUid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasAll([
+          'followerUid', 'followerName', 'followedUid', 'followedName',
+          'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'followerUid', 'followerName', 'followedUid', 'followedName',
+          'createdAt'
+        ])
+        && request.resource.data.followerUid == request.auth.uid
+        && request.resource.data.followedUid is string
+        && request.resource.data.followedUid != request.auth.uid
+        && followId == (request.resource.data.followerUid + '_'
+          + request.resource.data.followedUid)
+        && request.resource.data.followerName is string
+        && request.resource.data.followerName.size() > 0
+        && request.resource.data.followerName.size() <= 60
+        && request.resource.data.followedName is string
+        && request.resource.data.followedName.size() > 0
+        && request.resource.data.followedName.size() <= 60
+        && request.resource.data.createdAt is timestamp
+        && exists(
+          /databases/$(database)/documents/public_profiles/$(request.resource.data.followedUid)
+        );
+      allow update: if false;
+      allow delete: if signedIn()
+        && (resource.data.followerUid == request.auth.uid
+          || resource.data.followedUid == request.auth.uid);
+    }
+
     match /{path=**}/comments/{commentId} {
-      allow read: if request.auth != null
+      allow read: if signedIn()
         && resource.data.author_uid == request.auth.uid;
     }
 

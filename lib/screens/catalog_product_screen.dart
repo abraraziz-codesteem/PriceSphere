@@ -1,14 +1,20 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart' hide Thumb;
 
 import '../widgets/mall_details_sheet.dart';
 import '../data/market_data.dart';
 import '../services/alert_repository.dart';
+import '../services/live_price_service.dart';
 import '../services/market_repository.dart';
+import '../services/price_repository.dart';
+import '../services/shared_price_repository.dart';
 import '../services/settings_store.dart';
 import '../utils/format.dart';
 import '../widgets/compose_post_sheet.dart';
 import '../widgets/ui_kit.dart';
+import '../widgets/record_purchase_sheet.dart';
 import 'price_alerts_screen.dart';
+import 'live_search_screen.dart';
 import '../data/catalog_helpers.dart';
 
 /// One product: every mall's price, the differences, and the actions.
@@ -17,7 +23,7 @@ class CatalogProductScreen extends StatelessWidget {
 
   final CatalogProduct product;
 
-  Widget _heading(String t) => Padding(
+  static Widget _heading(String t) => Padding(
     padding: const EdgeInsets.fromLTRB(2, 18, 2, 8),
     child: Text(
       t,
@@ -31,10 +37,11 @@ class CatalogProductScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final live = LivePriceService.instance;
     return ScreenFrame(
       title: product.name,
       child: ListenableBuilder(
-        listenable: MarketRepository.instance,
+        listenable: Listenable.merge([MarketRepository.instance, live]),
         builder: (context, _) {
           final repo = MarketRepository.instance;
           final cmp = repo.compare(product);
@@ -108,6 +115,10 @@ class CatalogProductScreen extends StatelessWidget {
                     ),
                   ),
                 ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 10, 4, 0),
+                child: _LivePriceRow(product: product),
+              ),
               _heading('Prices by mall'),
               for (final m in cmp.prices)
                 Padding(
@@ -130,6 +141,28 @@ class CatalogProductScreen extends StatelessWidget {
                 label: 'Add Price',
                 icon: Icons.add,
                 onPressed: () => showAddPriceSheet(context, product),
+              ),
+              const SizedBox(height: 8),
+              GreenButton(
+                label: 'Record Purchase',
+                icon: Icons.receipt_long_outlined,
+                outlined: true,
+                onPressed: () async {
+                  final saved = await showRecordPurchaseSheet(
+                    context,
+                    itemName: product.name,
+                  );
+                  if (!saved || !context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        SettingsStore.instance.sharePurchaseHistory
+                            ? 'Purchase saved. It will appear in community price comparisons.'
+                            : 'Purchase saved to your private history.',
+                      ),
+                    ),
+                  );
+                },
               ),
               const SizedBox(height: 10),
               Row(
@@ -184,7 +217,7 @@ class CatalogProductScreen extends StatelessWidget {
                     product: product,
                     mall: best?.mall,
                   );
-                  if (posted) {
+                  if (posted != null) {
                     messenger.showSnackBar(
                       const SnackBar(content: Text('Posted to Community')),
                     );
@@ -236,10 +269,252 @@ class CatalogProductScreen extends StatelessWidget {
                   ),
                 ),
               ],
+              _ProductPurchaseHistory(product: product),
+              _CommunityPurchasePrices(product: product),
             ],
           );
         },
       ),
+    );
+  }
+}
+
+/// Price source status for the product page: shows whether the mall prices
+/// come from community/saved prices (Spark mode) and lets the user reload them
+/// or open the store search directly.
+class _LivePriceRow extends StatelessWidget {
+  const _LivePriceRow({required this.product});
+
+  final CatalogProduct product;
+
+  @override
+  Widget build(BuildContext context) {
+    final live = LivePriceService.instance;
+    final checking = live.isFetching(product.id);
+    final loadedAt = live.loadedAt(product.id);
+    final error = live.errorFor(product.id);
+    final hasLive = MarketRepository.instance.compare(product).hasLive;
+
+    final label = checking
+        ? 'Loading community prices…'
+        : hasLive
+        ? 'Community prices · checked ${formatDate(loadedAt ?? DateTime.now())}'
+        : loadedAt == null
+        ? 'No community prices yet · the prices below are catalog estimates.'
+        : 'Community prices checked ${formatDate(loadedAt)}. Estimate where none exist.';
+
+    return Row(
+      children: [
+        Icon(
+          hasLive ? Icons.sensors : Icons.info_outline,
+          size: 16,
+          color: hasLive ? kGreen : kMuted,
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            error != null && !hasLive ? '$label ($error)' : label,
+            style: TextStyle(
+              color: hasLive ? kGreen : kMuted,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+        if (checking)
+          const SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        else ...[
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) =>
+                      LiveSearchScreen(initialQuery: product.scraperQuery),
+                ),
+              );
+            },
+            child: const Text('Stores'),
+          ),
+          TextButton(
+            onPressed: () => MarketRepository.instance.refreshLivePrices(
+              product,
+              force: true,
+            ),
+            child: const Text('Refresh'),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _ProductPurchaseHistory extends StatefulWidget {
+  const _ProductPurchaseHistory({required this.product});
+
+  final CatalogProduct product;
+
+  @override
+  State<_ProductPurchaseHistory> createState() =>
+      _ProductPurchaseHistoryState();
+}
+
+class _ProductPurchaseHistoryState extends State<_ProductPurchaseHistory> {
+  List<PriceEntry> _entries = const [];
+  Object? _loadError;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    PriceRepository.instance.addListener(_load);
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ProductPurchaseHistory oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.product.id != widget.product.id) _load();
+  }
+
+  @override
+  void dispose() {
+    PriceRepository.instance.removeListener(_load);
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final entries = await PriceRepository.instance.load();
+      if (!mounted) return;
+      setState(() {
+        _entries =
+            entries
+                .where(
+                  (entry) =>
+                      entry.item.trim().toLowerCase() ==
+                      widget.product.name.trim().toLowerCase(),
+                )
+                .toList()
+              ..sort((a, b) => b.date.compareTo(a.date));
+        _loadError = null;
+        _loading = false;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loadError = error;
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        CatalogProductScreen._heading('Your purchase history'),
+        if (_loading)
+          const Center(child: CircularProgressIndicator())
+        else if (_loadError != null)
+          Text('Could not load your purchase history: $_loadError')
+        else if (_entries.isEmpty)
+          const Text(
+            'No purchases recorded for this catalog product yet.',
+            style: TextStyle(color: kMuted),
+          )
+        else
+          SoftCard(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: Column(
+              children: [
+                for (final entry in _entries)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('${entry.store} · ${formatDate(entry.date)}'),
+                    subtitle: Text(
+                      entry.receiptId == null
+                          ? 'Manually recorded'
+                          : 'From receipt',
+                    ),
+                    trailing: Text(
+                      money(entry.price),
+                      style: const TextStyle(
+                        color: kInk,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _CommunityPurchasePrices extends StatelessWidget {
+  const _CommunityPurchasePrices({required this.product});
+
+  final CatalogProduct product;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        CatalogProductScreen._heading('Community purchase prices'),
+        StreamBuilder<List<SharedPrice>>(
+          stream: SharedPriceRepository.instance.watchProduct(product.id),
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return Text('Could not load community prices: ${snapshot.error}');
+            }
+            if (snapshot.connectionState == ConnectionState.waiting &&
+                !snapshot.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+
+            final currentUid = FirebaseAuth.instance.currentUser?.uid;
+            final offers = (snapshot.data ?? const <SharedPrice>[])
+                .where((offer) => offer.ownerUid != currentUid)
+                .toList();
+            if (offers.isEmpty) {
+              return const Text(
+                'No other users have shared a purchase for this product yet.',
+                style: TextStyle(color: kMuted),
+              );
+            }
+            return SoftCard(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Column(
+                children: [
+                  for (final offer in offers)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        '${offer.store} · ${formatDate(offer.purchasedAt)}',
+                      ),
+                      subtitle: const Text('Shared by a community member'),
+                      trailing: Text(
+                        money(offer.price),
+                        style: const TextStyle(
+                          color: kInk,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
+        ),
+      ],
     );
   }
 }
@@ -327,6 +602,20 @@ class _MallRow extends StatelessWidget {
                       Text(
                         'Added by you · ${formatDate(price.date!)}',
                         style: const TextStyle(color: kMuted, fontSize: 12),
+                      )
+                    else if (price.isLive)
+                      Text(
+                        'Community price · ${formatDate(price.date ?? DateTime.now())}',
+                        style: const TextStyle(
+                          color: Color(0xFF1E6FD9),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      )
+                    else
+                      const Text(
+                        'Sample estimate',
+                        style: TextStyle(color: kMuted, fontSize: 12),
                       ),
                   ],
                 ),

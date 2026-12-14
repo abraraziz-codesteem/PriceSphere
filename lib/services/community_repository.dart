@@ -9,6 +9,7 @@ import 'package:sqflite/sqflite.dart';
 
 import 'app_database.dart';
 import 'user_data_sync.dart';
+import 'drive_service.dart';
 
 /// Name and photo shown on the posts you write.
 const String kMyName = 'Alex C.';
@@ -144,6 +145,13 @@ class PostComment {
   );
 }
 
+class CommunityFollow {
+  const CommunityFollow({required this.uid, required this.displayName});
+
+  final String uid;
+  final String displayName;
+}
+
 abstract interface class CommunityCommentStore {
   ValueListenable<String?> get commentSyncError;
   Stream<List<PostComment>> watchSharedComments(String postId);
@@ -186,6 +194,8 @@ class CommunityRepository extends ChangeNotifier
   static const _publicPosts = 'community_posts';
 
   FirebaseFirestore get _firestore => FirebaseFirestore.instance;
+  CollectionReference<Map<String, dynamic>> get _publicFollows =>
+      _firestore.collection('user_follows');
   @override
   final ValueNotifier<String?> commentSyncError = ValueNotifier<String?>(null);
 
@@ -313,29 +323,131 @@ class CommunityRepository extends ChangeNotifier
     notifyListeners();
   }
 
-  // ------------------------------------------------------------ following
-  /// Names of the people you follow.
-  Future<Set<String>> loadFollowing() async {
-    final db = await _open();
-    final rows = await db.query(_follows);
-    return {for (final r in rows) r['user_name'] as String};
+  Future<void> deleteAuthoredPublicPosts(String uid) async {
+    final snapshot = await _firestore
+        .collection(_publicPosts)
+        .where('authorUid', isEqualTo: uid)
+        .get();
+    for (var start = 0; start < snapshot.docs.length; start += 450) {
+      final batch = _firestore.batch();
+      final end = (start + 450).clamp(0, snapshot.docs.length);
+      for (final post in snapshot.docs.sublist(start, end)) {
+        batch.delete(post.reference);
+      }
+      await batch.commit();
+    }
+    for (final doc in snapshot.docs) {
+      final imageId = doc.data()['imageId'] as String?;
+      if (imageId != null) {
+        await DriveService.instance.deleteSharedImage(imageId);
+      }
+    }
   }
 
-  Future<void> setFollowing(String userName, bool follow) async {
-    final db = await _open();
-    if (follow) {
-      final row = <String, Object?>{'user_name': userName};
-      await db.insert(
-        _follows,
-        row,
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
-      await UserDataSync.instance.upsert('community_follows', row);
-    } else {
-      await db.delete(_follows, where: 'user_name = ?', whereArgs: [userName]);
-      await UserDataSync.instance.delete('community_follows', userName);
+  // ------------------------------------------------------------ following
+  Stream<Set<String>> watchFollowingUids() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return Stream.value(const <String>{});
+    return _publicFollows
+        .where('followerUid', isEqualTo: uid)
+        .snapshots()
+        .map(
+          (snapshot) => {
+            for (final doc in snapshot.docs) doc['followedUid'] as String,
+          },
+        );
+  }
+
+  Stream<Set<String>> watchFollowerUids() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return Stream.value(const <String>{});
+    return _publicFollows
+        .where('followedUid', isEqualTo: uid)
+        .snapshots()
+        .map(
+          (snapshot) => {
+            for (final doc in snapshot.docs) doc['followerUid'] as String,
+          },
+        );
+  }
+
+  Stream<List<CommunityFollow>> watchFollowingUsers() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return Stream.value(const []);
+    return _publicFollows
+        .where('followerUid', isEqualTo: uid)
+        .snapshots()
+        .map(
+          (snapshot) => [
+            for (final doc in snapshot.docs)
+              CommunityFollow(
+                uid: doc['followedUid'] as String,
+                displayName:
+                    doc['followedName'] as String? ?? 'PriceSphere member',
+              ),
+          ],
+        );
+  }
+
+  Stream<List<CommunityFollow>> watchFollowers() {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return Stream.value(const []);
+    return _publicFollows
+        .where('followedUid', isEqualTo: uid)
+        .snapshots()
+        .map(
+          (snapshot) => [
+            for (final doc in snapshot.docs)
+              CommunityFollow(
+                uid: doc['followerUid'] as String,
+                displayName:
+                    doc['followerName'] as String? ?? 'PriceSphere member',
+              ),
+          ],
+        );
+  }
+
+  Future<void> setFollowingUser({
+    required String targetUid,
+    required String targetName,
+    required bool follow,
+  }) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) throw StateError('Sign in to follow community members.');
+    if (user.uid == targetUid) return;
+    final reference = _publicFollows.doc('${user.uid}_$targetUid');
+    if (!follow) {
+      await reference.delete();
+      return;
     }
-    notifyListeners();
+    await reference.set({
+      'followerUid': user.uid,
+      'followerName': user.displayName ?? 'PriceSphere member',
+      'followedUid': targetUid,
+      'followedName': targetName,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  Future<void> deletePublicFollows(String uid) async {
+    final outgoing = await _publicFollows
+        .where('followerUid', isEqualTo: uid)
+        .get();
+    final incoming = await _publicFollows
+        .where('followedUid', isEqualTo: uid)
+        .get();
+    final references = {
+      for (final doc in outgoing.docs) doc.reference,
+      for (final doc in incoming.docs) doc.reference,
+    }.toList();
+    for (var start = 0; start < references.length; start += 450) {
+      final batch = _firestore.batch();
+      final end = (start + 450).clamp(0, references.length);
+      for (final reference in references.sublist(start, end)) {
+        batch.delete(reference);
+      }
+      await batch.commit();
+    }
   }
 
   // ------------------------------------------------------------- comments
@@ -421,6 +533,8 @@ class CommunityRepository extends ChangeNotifier
   /// Removes the people you follow and your comments.
   Future<void> clearAll() async {
     final db = await _open();
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid != null) await deletePublicFollows(uid);
     final follows = await db.query(_follows, columns: ['user_name']);
     final comments = await db.query(_comments, columns: ['id']);
     await db.delete(_follows);

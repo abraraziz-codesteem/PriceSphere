@@ -2,6 +2,7 @@
   "project_info": {
     "project_number": "267232476171",
     "project_id": "price-sphere",
+    "firebase_url": "https://price-sphere-default-rtdb.asia-southeast1.firebasedatabase.app",
     "storage_bucket": "price-sphere.firebasestorage.app"
   },
   "client": [

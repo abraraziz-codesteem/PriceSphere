@@ -60,9 +60,9 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
     try {
       final file = await ImagePicker().pickImage(
         source: source,
-        maxWidth: 512,
-        maxHeight: 512,
-        imageQuality: 80,
+        maxWidth: 256,
+        maxHeight: 256,
+        imageQuality: 65,
       );
       if (file == null) return;
       final bytes = await file.readAsBytes();

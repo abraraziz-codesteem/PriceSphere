@@ -8,9 +8,11 @@ import '../services/app_database.dart';
 import '../services/auth_service.dart';
 import '../services/community_repository.dart';
 import '../services/drive_service.dart';
+import '../services/messaging_repository.dart';
 import '../services/market_repository.dart';
 import '../services/profile_repository.dart';
 import '../services/receipt_repository.dart';
+import '../services/shared_price_repository.dart';
 import '../services/settings_store.dart';
 import '../services/user_data_sync.dart';
 import '../widgets/ui_kit.dart';
@@ -149,6 +151,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final messenger = ScaffoldMessenger.of(context);
 
     try {
+      await _s.setSharePurchaseHistory(false);
+      final uid = AuthService.instance.currentUser?.uid;
+      if (uid != null) {
+        await SharedPriceRepository.instance.deleteOwnedPrices(uid);
+        await MessagingRepository.instance.deleteAuthoredMessages(uid);
+      }
       await UserDataSync.instance.deleteAll();
       await ReceiptRepository.instance.load();
       for (final r in [...ReceiptRepository.instance.receipts]) {
@@ -321,7 +329,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ScreenFrame(
           title: 'Settings',
           child: ListenableBuilder(
-            listenable: Listenable.merge([_s, UserDataSync.instance]),
+            listenable: Listenable.merge([
+              _s,
+              UserDataSync.instance,
+              SharedPriceRepository.instance,
+            ]),
             builder: (context, _) => ListView(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
               children: [
@@ -358,25 +370,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 _heading('SHOPPING'),
                 _row('Default mall', _s.defaultMall, _pickMall),
+                _heading('COMMUNITY'),
+                SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  title: const Text('Share purchase prices'),
+                  subtitle: const Text(
+                    'Share matching product, price, store, and purchase date '
+                    'with signed-in users. Your name and receipt images are '
+                    'not shared.',
+                  ),
+                  value: _s.sharePurchaseHistory,
+                  onChanged: (enabled) async {
+                    if (enabled) {
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('Share purchase prices?'),
+                          content: const Text(
+                            'Your matching purchase records (product, price, '
+                            'store, and date) will be visible to signed-in '
+                            'PriceSphere users. You can turn sharing off at '
+                            'any time to remove them.',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('Share prices'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true) return;
+                    }
+
+                    try {
+                      await _s.setSharePurchaseHistory(enabled);
+                    } catch (error) {
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Could not update price sharing: $error',
+                            ),
+                          ),
+                        );
+                      }
+                    }
+                  },
+                ),
                 _heading('BACKUP'),
                 ValueListenableBuilder<String?>(
                   valueListenable: DriveService.instance.email,
-                  builder: (_, email, _) => _row(
-                    'Google Drive',
-                    email ?? 'Not connected (connect it in Profile)',
-                    null,
-                  ),
+                  builder: (_, email, _) =>
+                      _row('Google Drive', email ?? 'Not connected ', null),
                 ),
                 _heading('ABOUT'),
                 if (_s.syncError != null ||
                     UserDataSync.instance.syncError != null ||
+                    SharedPriceRepository.instance.syncError != null ||
                     UserDataSync.instance.isMigrating)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Text(
                       UserDataSync.instance.isMigrating
                           ? 'Uploading existing data to Firebase…'
-                          : 'Sync issue: ${UserDataSync.instance.syncError ?? _s.syncError}',
+                          : 'Sync issue: ${SharedPriceRepository.instance.syncError ?? UserDataSync.instance.syncError ?? _s.syncError}',
                       style: TextStyle(
                         color: UserDataSync.instance.isMigrating
                             ? kMuted
@@ -390,7 +452,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _row('Delete all my data', '', _wipe, color: Colors.red),
                 _heading('ACCOUNT'),
                 _row('Sign out', '', _signOut, compactTrailingIcon: true),
-                _row('Delete account', '', _deleteAccount, color: Colors.red),
+                _row(
+                  'Delete account',
+                  '',
+                  _deleteAccount,
+                  color: Colors.red,
+                  compactTrailingIcon: true,
+                ),
               ],
             ),
           ),

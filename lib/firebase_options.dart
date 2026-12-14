@@ -45,6 +45,8 @@ class DefaultFirebaseOptions {
     appId: '1:267232476171:web:8c3545a142d8b31f061b0e',
     messagingSenderId: '267232476171',
     projectId: 'price-sphere',
+    databaseURL:
+        'https://price-sphere-default-rtdb.asia-southeast1.firebasedatabase.app',
     authDomain: 'price-sphere.firebaseapp.com',
     storageBucket: 'price-sphere.firebasestorage.app',
     measurementId: 'G-KVMDE0DP47',
@@ -55,6 +57,8 @@ class DefaultFirebaseOptions {
     appId: '1:267232476171:android:62785fa8f9211e05061b0e',
     messagingSenderId: '267232476171',
     projectId: 'price-sphere',
+    databaseURL:
+        'https://price-sphere-default-rtdb.asia-southeast1.firebasedatabase.app',
     storageBucket: 'price-sphere.firebasestorage.app',
   );
   static const FirebaseOptions ios = FirebaseOptions(
@@ -62,6 +66,8 @@ class DefaultFirebaseOptions {
     appId: '1:267232476171:ios:a694b3364a562d29061b0e',
     messagingSenderId: '267232476171',
     projectId: 'price-sphere',
+    databaseURL:
+        'https://price-sphere-default-rtdb.asia-southeast1.firebasedatabase.app',
     storageBucket: 'price-sphere.firebasestorage.app',
     iosBundleId: 'com.example.priceSphereApp',
   );
@@ -70,6 +76,8 @@ class DefaultFirebaseOptions {
     appId: '1:267232476171:ios:a694b3364a562d29061b0e',
     messagingSenderId: '267232476171',
     projectId: 'price-sphere',
+    databaseURL:
+        'https://price-sphere-default-rtdb.asia-southeast1.firebasedatabase.app',
     storageBucket: 'price-sphere.firebasestorage.app',
     iosBundleId: 'com.example.priceSphereApp',
   );
@@ -79,6 +87,8 @@ class DefaultFirebaseOptions {
     appId: '1:267232476171:web:119cae3af6187dc2061b0e',
     messagingSenderId: '267232476171',
     projectId: 'price-sphere',
+    databaseURL:
+        'https://price-sphere-default-rtdb.asia-southeast1.firebasedatabase.app',
     authDomain: 'price-sphere.firebaseapp.com',
     storageBucket: 'price-sphere.firebasestorage.app',
     measurementId: 'G-CNFJ7KZGHY',

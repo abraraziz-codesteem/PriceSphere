@@ -2,6 +2,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
+import 'messaging_repository.dart';
+import 'community_repository.dart';
+import 'shared_price_repository.dart';
 import 'settings_store.dart';
 import 'user_data_sync.dart';
 
@@ -132,6 +135,14 @@ class AuthService {
       );
     }
 
+    await SharedPriceRepository.instance.configure(
+      uid: user.uid,
+      enabled: false,
+    );
+    await SharedPriceRepository.instance.deleteOwnedPrices(user.uid);
+    await CommunityRepository.instance.deleteAuthoredPublicPosts(user.uid);
+    await CommunityRepository.instance.deletePublicFollows(user.uid);
+    await MessagingRepository.instance.deleteAccountData(user.uid);
     await UserDataSync.instance.deleteAccountData(user.uid);
     await user.delete();
     if (_supportsNativeGoogleSignIn) {

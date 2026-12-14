@@ -3,10 +3,15 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 class PriceHistoryPoint {
-  const PriceHistoryPoint({required this.date, required this.price});
+  const PriceHistoryPoint({
+    required this.date,
+    required this.price,
+    this.store,
+  });
 
   final DateTime date;
   final double price;
+  final String? store;
 }
 
 class ProductPriceHistoryScreen extends StatelessWidget {
@@ -65,10 +70,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
                             _emptyHistory(),
                           if (points.isNotEmpty) ...[
                             const SizedBox(height: 14),
-                            _purchaseHistoryCard(
-                              firstPoint: firstPoint!,
-                              lastPoint: points.last,
-                            ),
+                            _purchaseHistoryCard(points: points),
                           ],
                         ],
                       ),
@@ -387,10 +389,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
     );
   }
 
-  Widget _purchaseHistoryCard({
-    required PriceHistoryPoint firstPoint,
-    required PriceHistoryPoint lastPoint,
-  }) {
+  Widget _purchaseHistoryCard({required List<PriceHistoryPoint> points}) {
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
       decoration: BoxDecoration(
@@ -409,7 +408,7 @@ class ProductPriceHistoryScreen extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'Your recorded prices',
+            'Purchase history details',
             style: TextStyle(
               color: _ink,
               fontSize: 14,
@@ -417,45 +416,40 @@ class ProductPriceHistoryScreen extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(child: _priceDate(firstPoint.date, firstPoint.price)),
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 8),
-                child: Icon(
-                  Icons.arrow_forward_rounded,
-                  color: Color(0xFF9AA5A9),
-                  size: 28,
-                ),
+          for (final point in points.reversed)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.receipt_long_outlined,
+                    size: 19,
+                    color: Color(0xFF68737A),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${point.store ?? 'Recorded price'} · '
+                      '${point.date.month}/${point.date.day}/${point.date.year}',
+                      style: const TextStyle(
+                        color: Color(0xFF39454B),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    _currency(point.price),
+                    style: const TextStyle(
+                      color: Colors.black,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
               ),
-              Expanded(child: _priceDate(lastPoint.date, lastPoint.price)),
-            ],
-          ),
+            ),
         ],
       ),
-    );
-  }
-
-  Widget _priceDate(DateTime date, double price) {
-    return Column(
-      children: [
-        Text(
-          '${date.month}/${date.day}/${date.year}',
-          style: const TextStyle(
-            color: Color(0xFF39454B),
-            fontSize: 13,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        Text(
-          _currency(price),
-          style: const TextStyle(
-            color: Colors.black,
-            fontSize: 22,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-      ],
     );
   }
 

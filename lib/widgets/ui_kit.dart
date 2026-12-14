@@ -25,6 +25,7 @@ class ScreenFrame extends StatelessWidget {
     required this.title,
     required this.child,
     this.trailing,
+    this.trailingWidth = 48,
     this.fab,
     this.bottomBar,
   });
@@ -32,6 +33,7 @@ class ScreenFrame extends StatelessWidget {
   final String title;
   final Widget child;
   final Widget? trailing;
+  final double trailingWidth;
   final Widget? fab;
   final Widget? bottomBar;
 
@@ -77,7 +79,7 @@ class ScreenFrame extends StatelessWidget {
                             ),
                           ),
                         ),
-                        SizedBox(width: 48, child: trailing),
+                        SizedBox(width: trailingWidth, child: trailing),
                       ],
                     ),
                   ),

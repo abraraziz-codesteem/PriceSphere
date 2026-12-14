@@ -76,10 +76,11 @@ class MyPricesScreen extends StatefulWidget {
 }
 
 class _RecordedPrice {
-  const _RecordedPrice(this.date, this.price);
+  const _RecordedPrice(this.date, this.price, this.store);
 
   final DateTime date;
   final double price;
+  final String store;
 }
 
 class _MyPricesScreenState extends State<MyPricesScreen> {
@@ -157,7 +158,7 @@ class _MyPricesScreenState extends State<MyPricesScreen> {
       addItem(entry.item, '');
       pricesByKey
           .putIfAbsent(key, () => [])
-          .add(_RecordedPrice(entry.date, entry.price));
+          .add(_RecordedPrice(entry.date, entry.price, entry.store));
     }
     for (final report in catalogPrices) {
       final product = kProductById[report.productId];
@@ -166,7 +167,7 @@ class _MyPricesScreenState extends State<MyPricesScreen> {
       addItem(product.name, product.image ?? '');
       pricesByKey
           .putIfAbsent(key, () => [])
-          .add(_RecordedPrice(report.date, report.price));
+          .add(_RecordedPrice(report.date, report.price, report.mall));
     }
 
     final result = <TrackedItem>[];
@@ -187,7 +188,11 @@ class _MyPricesScreenState extends State<MyPricesScreen> {
           change: change,
           history: [
             for (final record in records)
-              PriceHistoryPoint(date: record.date, price: record.price),
+              PriceHistoryPoint(
+                date: record.date,
+                price: record.price,
+                store: record.store,
+              ),
           ],
         ),
       );

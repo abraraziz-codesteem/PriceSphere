@@ -15,20 +15,30 @@ class DriveException implements Exception {
   String toString() => message;
 }
 
+class SharedDriveImage {
+  const SharedDriveImage({required this.id, required this.url});
+
+  final String id;
+  final String url;
+}
+
 /// Connects the user's Google Drive and saves receipt photos in a
 /// "PriceSphere Receipts" folder. The app only sees files it created itself
 /// (the drive.file scope), never the rest of the user's Drive.
 class DriveService {
   DriveService._();
   static final DriveService instance = DriveService._();
+  static const maxSharedImageBytes = 400 * 1024;
 
   // Keep this aligned with the OAuth web client registered in Firebase.
   static const String _serverClientId =
       '267232476171-33qk7hsip9va42pdrhk295ju5dkkrghk.apps.googleusercontent.com';
   static const _scopes = <String>[drive.DriveApi.driveFileScope];
   static const _folderName = 'PriceSphere Receipts';
+  static const _sharedImagesFolderName = 'PriceSphere Shared Images';
   static const _connectedKey = 'drive_connected';
   static const _folderKey = 'drive_folder_id';
+  static const _sharedImagesFolderKey = 'drive_shared_images_folder_id';
 
   /// The connected Google account's email, or null when not connected.
   final ValueNotifier<String?> email = ValueNotifier<String?>(null);
@@ -145,6 +155,86 @@ class DriveService {
     }
   }
 
+  /// Uploads a compressed image and makes its link readable so chat peers and
+  /// community members can display it without access to the owner's Drive.
+  /// The returned ID is stored in Firestore; image bytes are never stored there.
+  Future<SharedDriveImage> uploadSharedImage(
+    Uint8List bytes, {
+    required String fileName,
+  }) async {
+    if (bytes.isEmpty || bytes.lengthInBytes > maxSharedImageBytes) {
+      throw DriveException('Choose an image smaller than 400 KB.');
+    }
+    if (_account == null) await connect();
+    final account = _account;
+    if (account == null) {
+      throw DriveException('Connect Google Drive to share this image.');
+    }
+
+    final client = _AuthClient(await _authHeaders(account));
+    String? fileId;
+    try {
+      final api = drive.DriveApi(client);
+      final folderId = await _ensureSharedImagesFolder(api);
+      final created = await api.files.create(
+        drive.File(name: fileName, mimeType: 'image/jpeg', parents: [folderId]),
+        uploadMedia: drive.Media(
+          Stream<List<int>>.value(bytes),
+          bytes.length,
+          contentType: 'image/jpeg',
+        ),
+        $fields: 'id',
+      );
+      fileId = created.id;
+      if (fileId == null) {
+        throw DriveException('Drive did not return an image ID.');
+      }
+
+      await api.permissions.create(
+        drive.Permission(type: 'anyone', role: 'reader'),
+        fileId,
+        $fields: 'id',
+      );
+      final sharedFile = await api.files.get(
+        fileId,
+        $fields: 'id,webContentLink',
+      ) as drive.File;
+      final contentUrl = sharedFile.webContentLink;
+      if (contentUrl == null || contentUrl.isEmpty) {
+        throw DriveException('Drive did not provide a viewable image link.');
+      }
+      return SharedDriveImage(id: fileId, url: contentUrl);
+    } catch (error) {
+      if (fileId != null) {
+        try {
+          await drive.DriveApi(client).files.delete(fileId);
+        } catch (_) {}
+      }
+      if (error is DriveException) rethrow;
+      throw DriveException(
+        'Could not share the image from Google Drive: $error',
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> deleteSharedImage(String fileId) async {
+    final account = _account;
+    if (account == null) return;
+    final client = _AuthClient(await _authHeaders(account));
+    try {
+      await drive.DriveApi(client).files.delete(fileId);
+    } catch (error) {
+      debugPrint('Could not remove shared Drive image: $error');
+    } finally {
+      client.close();
+    }
+  }
+
+  static String sharedImageUrl(String fileId) =>
+      'https://drive.google.com/uc?export=download&id=$fileId';
+
   Future<Map<String, String>> _authHeaders(GoogleSignInAccount account) async {
     final client = account.authorizationClient;
     var headers = await client.authorizationHeaders(_scopes);
@@ -194,6 +284,42 @@ class DriveService {
 
     if (id == null) throw DriveException('Could not create the Drive folder.');
     await prefs.setString(_folderKey, id);
+    return id;
+  }
+
+  Future<String> _ensureSharedImagesFolder(drive.DriveApi api) async {
+    final prefs = await SharedPreferences.getInstance();
+    final cached = prefs.getString(_sharedImagesFolderKey);
+    if (cached != null) {
+      try {
+        final folder =
+            await api.files.get(cached, $fields: 'id,trashed') as drive.File;
+        if (folder.trashed != true) return cached;
+      } catch (_) {}
+    }
+
+    final found = await api.files.list(
+      q:
+          "mimeType='application/vnd.google-apps.folder' "
+          "and name='$_sharedImagesFolderName' and trashed=false",
+      spaces: 'drive',
+      $fields: 'files(id)',
+    );
+    final existing = found.files;
+    var id = (existing != null && existing.isNotEmpty)
+        ? existing.first.id
+        : null;
+    id ??= (await api.files.create(
+      drive.File(
+        name: _sharedImagesFolderName,
+        mimeType: 'application/vnd.google-apps.folder',
+      ),
+      $fields: 'id',
+    )).id;
+    if (id == null) {
+      throw DriveException('Could not create the shared images folder.');
+    }
+    await prefs.setString(_sharedImagesFolderKey, id);
     return id;
   }
 }

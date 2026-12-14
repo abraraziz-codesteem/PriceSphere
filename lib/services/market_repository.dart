@@ -1,10 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 import '../data/market_data.dart';
 import 'app_database.dart';
+import 'live_price_service.dart';
 import 'user_data_sync.dart';
+import 'settings_store.dart';
+import 'drive_service.dart';
 
 String _newId() => DateTime.now().microsecondsSinceEpoch.toString();
 
@@ -26,12 +31,38 @@ class UserPrice {
 }
 
 class MallPrice {
-  const MallPrice(this.mall, this.price, {this.byUser = false, this.date});
+  const MallPrice(
+    this.mall,
+    this.price, {
+    this.byUser = false,
+    this.isCommunity = false,
+    this.date,
+    this.isLive = false,
+    this.url,
+    this.title,
+  });
 
   final String mall;
   final double? price; // null = not sold here
   final bool byUser;
+  final bool isCommunity;
   final DateTime? date;
+
+  /// True when the price came from a store check (community price or a store
+  /// price the user saved), rather than a catalog estimate.
+  final bool isLive;
+
+  /// The store page for this price, when known.
+  final String? url;
+
+  /// The store's own title for the product, when known.
+  final String? title;
+
+  String get sourceLabel => isLive
+      ? (isCommunity ? 'community purchase' : 'saved price')
+      : byUser
+      ? 'your price'
+      : 'sample estimate';
 }
 
 class Comparison {
@@ -47,6 +78,9 @@ class Comparison {
   MallPrice? get best => available.isEmpty ? null : available.first;
   MallPrice? get worst => available.isEmpty ? null : available.last;
 
+  /// True when at least one mall's price came from a live lookup.
+  bool get hasLive => prices.any((p) => p.isLive);
+
   double get saving =>
       (best == null || worst == null) ? 0 : worst!.price! - best!.price!;
   double get savingPercent =>
@@ -58,6 +92,8 @@ class MarketRepository extends ChangeNotifier {
     UserDataSync.instance.addCollectionListener('product_prices', () {
       unawaited(load());
     });
+    // Community and saved prices change the comparison, so refresh listeners.
+    LivePriceService.instance.addListener(notifyListeners);
   }
   static final MarketRepository instance = MarketRepository._();
 
@@ -88,15 +124,54 @@ class MarketRepository extends ChangeNotifier {
       [for (final prices in _byProduct.values) ...prices]
         ..sort((a, b) => a.date.compareTo(b.date));
 
-  /// Sample prices, with the newest price you added replacing a mall's price.
+  /// Catalog matches ordered by their cheapest currently available offer.
+  List<Comparison> searchProducts(String query) {
+    final normalizedQuery = query.trim().toLowerCase();
+    if (normalizedQuery.isEmpty) return [];
+
+    final results = [
+      for (final product in kProducts)
+        if (product.name.toLowerCase().contains(normalizedQuery))
+          compare(product),
+    ];
+    results.sort((a, b) {
+      final aPrice = a.best?.price ?? double.infinity;
+      final bPrice = b.best?.price ?? double.infinity;
+      final priceOrder = aPrice.compareTo(bPrice);
+      return priceOrder != 0
+          ? priceOrder
+          : a.product.name.compareTo(b.product.name);
+    });
+    return results;
+  }
+
+  /// The comparison for a product.
+  ///
+  /// Each mall uses, in order of preference: a live price from the store, the
+  /// newest price you added, or the bundled sample estimate. Cheapest first.
   Comparison compare(CatalogProduct p) {
     final latest = <String, UserPrice>{};
     for (final u in _byProduct[p.id] ?? const <UserPrice>[]) {
       latest[u.mall] = u; // oldest to newest, so the newest wins
     }
+    final live = <String, LivePrice>{};
+    for (final l in LivePriceService.instance.pricesFor(p.id)) {
+      final current = live[l.mall];
+      if (current == null || l.price < current.price) live[l.mall] = l;
+    }
     final list = <MallPrice>[
       for (var i = 0; i < kMalls.length; i++)
-        if (latest[kMalls[i]] != null)
+        if (live[kMalls[i]] != null)
+          MallPrice(
+            kMalls[i],
+            live[kMalls[i]]!.price,
+            isLive: true,
+            isCommunity: live[kMalls[i]]!.fromUser,
+            date: live[kMalls[i]]!.checkedAt,
+            url: live[kMalls[i]]!.url,
+            title: live[kMalls[i]]!.title,
+          )
+        else if (latest[kMalls[i]] != null)
           MallPrice(
             kMalls[i],
             latest[kMalls[i]]!.price,
@@ -114,6 +189,30 @@ class MarketRepository extends ChangeNotifier {
     });
     return Comparison(p, list);
   }
+
+  /// Shows community and saved prices right away, then re-reads them from
+  /// Firestore when the cached copy is older than the cache age.
+  Future<void> refreshLivePrices(
+    CatalogProduct product, {
+    bool force = false,
+  }) async {
+    final live = LivePriceService.instance;
+    if (force || !live.isFresh(product.id)) {
+      await live.loadCached(product.id);
+    }
+  }
+
+  /// Free-text search of other users' shared purchases (Spark-friendly: one
+  /// Firestore read, no server work). Returns the cheapest first.
+  Future<List<StoreResult>> searchLiveProducts(
+    String query, {
+    List<String> malls = kMalls,
+    bool force = false,
+  }) => LivePriceService.instance.searchProducts(
+    query,
+    malls: malls,
+    force: force,
+  );
 
   Future<void> addPrice(String productId, String mall, double price) async {
     final db = await AppDatabase.instance.database;
@@ -319,6 +418,10 @@ class UserPost {
     required this.createdAt,
     required this.likes,
     required this.liked,
+    this.authorUid = '',
+    this.authorName = '',
+    this.imageId,
+    this.imageUrl,
   });
 
   final String id;
@@ -331,6 +434,10 @@ class UserPost {
   final DateTime createdAt;
   final int likes;
   final bool liked;
+  final String authorUid;
+  final String authorName;
+  final String? imageId;
+  final String? imageUrl;
 }
 
 class PostRepository extends ChangeNotifier {
@@ -338,13 +445,67 @@ class PostRepository extends ChangeNotifier {
     UserDataSync.instance.addCollectionListener('posts', () {
       unawaited(load());
     });
+    _publicSubscription = FirebaseAuth.instance.authStateChanges().listen((
+      user,
+    ) {
+      _publicFeedSubscription?.cancel();
+      _publicPosts = const [];
+      if (user == null) {
+        notifyListeners();
+        return;
+      }
+      _publicFeedSubscription = FirebaseFirestore.instance
+          .collection('community_posts')
+          .orderBy('createdAt', descending: true)
+          .limit(100)
+          .snapshots()
+          .listen(
+            (snapshot) {
+              _publicPosts = [
+                for (final doc in snapshot.docs)
+                  UserPost(
+                    id: doc.id,
+                    kind: doc.data()['kind'] as String? ?? 'discussion',
+                    categoryId: doc.data()['categoryId'] as String? ?? 'more',
+                    message: doc.data()['message'] as String? ?? '',
+                    productId: doc.data()['productId'] as String?,
+                    mall: doc.data()['mall'] as String?,
+                    price: (doc.data()['price'] as num?)?.toDouble(),
+                    createdAt: (doc.data()['createdAt'] as Timestamp).toDate(),
+                    likes: (doc.data()['likes'] as num?)?.toInt() ?? 0,
+                    liked: false,
+                    authorUid: doc.data()['authorUid'] as String? ?? '',
+                    authorName: doc.data()['authorName'] as String? ?? 'Member',
+                    imageId: doc.data()['imageId'] as String?,
+                    imageUrl: doc.data()['imageUrl'] as String?,
+                  ),
+              ];
+              notifyListeners();
+            },
+            onError: (Object error) {
+              debugPrint('Community feed listener failed: $error');
+            },
+          );
+    });
   }
   static final PostRepository instance = PostRepository._();
 
   List<UserPost> _posts = const [];
+  List<UserPost> _publicPosts = const [];
+  late final StreamSubscription<User?> _publicSubscription;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
+  _publicFeedSubscription;
 
   /// Newest first.
   List<UserPost> get posts => _posts;
+  List<UserPost> get communityPosts => _publicPosts;
+
+  @override
+  void dispose() {
+    _publicSubscription.cancel();
+    _publicFeedSubscription?.cancel();
+    super.dispose();
+  }
 
   Future<void> load() async {
     final db = await AppDatabase.instance.database;
@@ -362,20 +523,33 @@ class PostRepository extends ChangeNotifier {
           createdAt: DateTime.parse(r['created_at'] as String),
           likes: r['likes'] as int,
           liked: (r['liked'] as int) == 1,
+          authorUid: r['author_uid'] as String? ?? '',
+          authorName: r['author_name'] as String? ?? '',
+          imageId: r['image_id'] as String?,
+          imageUrl: r['image_url'] as String?,
         ),
     ];
     notifyListeners();
   }
 
-  Future<void> create({
+  Future<bool> create({
     required String kind,
     required String categoryId,
     required String message,
     String? productId,
     String? mall,
     double? price,
+    String? imageId,
+    String? imageUrl,
   }) async {
     final db = await AppDatabase.instance.database;
+    final createdAt = DateTime.now();
+    final user = FirebaseAuth.instance.currentUser;
+    final authorName = user == null
+        ? ''
+        : (SettingsStore.instance.name.trim().isEmpty
+              ? (user.displayName ?? 'PriceSphere member')
+              : SettingsStore.instance.name.trim());
     final row = <String, Object?>{
       'id': _newId(),
       'kind': kind,
@@ -384,34 +558,120 @@ class PostRepository extends ChangeNotifier {
       'product_id': productId,
       'mall': mall,
       'price': price,
-      'created_at': DateTime.now().toIso8601String(),
+      'created_at': createdAt.toIso8601String(),
       'likes': 0,
       'liked': 0,
+      'author_uid': user?.uid ?? '',
+      'author_name': authorName,
+      'image_id': imageId,
+      'image_url': imageUrl,
     };
     await db.insert('posts', row);
     await UserDataSync.instance.upsert('posts', row);
-    await load();
-  }
-
-  Future<void> toggleLike(UserPost p) async {
-    final db = await AppDatabase.instance.database;
-    await db.update(
-      'posts',
-      {'liked': p.liked ? 0 : 1, 'likes': p.likes + (p.liked ? -1 : 1)},
-      where: 'id = ?',
-      whereArgs: [p.id],
-    );
-    final rows = await db.query('posts', where: 'id = ?', whereArgs: [p.id]);
-    if (rows.isNotEmpty) {
-      await UserDataSync.instance.upsert('posts', rows.first);
+    if (user != null) {
+      final publicPost = FirebaseFirestore.instance
+          .collection('community_posts')
+          .doc(row['id'] as String);
+      final userPost = UserPost(
+        id: row['id'] as String,
+        kind: kind,
+        categoryId: categoryId,
+        message: message,
+        productId: productId,
+        mall: mall,
+        price: price,
+        createdAt: createdAt,
+        likes: 0,
+        liked: false,
+        authorUid: user.uid,
+        authorName: authorName,
+        imageId: imageId,
+        imageUrl: imageUrl,
+      );
+      _publicPosts = [
+        userPost,
+        for (final post in _publicPosts)
+          if (post.id != row['id']) post,
+      ];
+      notifyListeners();
+      try {
+        await publicPost.set({
+          'authorUid': user.uid,
+          'authorName': authorName,
+          'kind': kind,
+          'categoryId': categoryId,
+          'message': message,
+          'productId': productId,
+          'mall': mall,
+          'price': price,
+          'likes': 0,
+          'createdAt': Timestamp.fromDate(createdAt),
+          if (imageId != null) 'imageId': imageId,
+          if (imageUrl != null) 'imageUrl': imageUrl,
+        });
+      } catch (error) {
+        debugPrint('Community post saved locally; publishing failed: $error');
+        await load();
+        return false;
+      }
     }
     await load();
+    return user != null;
+  }
+
+  Future<void> toggleLike(String postId) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+
+    final post = FirebaseFirestore.instance
+        .collection('community_posts')
+        .doc(postId);
+    final like = post.collection('likes').doc(uid);
+    await FirebaseFirestore.instance.runTransaction((transaction) async {
+      final postSnapshot = await transaction.get(post);
+      final likeSnapshot = await transaction.get(like);
+      if (!postSnapshot.exists) {
+        throw StateError('This post is no longer available.');
+      }
+      final count = (postSnapshot.data()?['likes'] as num?)?.toInt() ?? 0;
+      if (likeSnapshot.exists) {
+        transaction.delete(like);
+        transaction.update(post, {'likes': count > 0 ? count - 1 : 0});
+      } else {
+        transaction.set(like, {
+          'userUid': uid,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+        transaction.update(post, {'likes': count + 1});
+      }
+    });
+  }
+
+  Stream<bool> watchLiked(String postId) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return Stream.value(false);
+    return FirebaseFirestore.instance
+        .collection('community_posts')
+        .doc(postId)
+        .collection('likes')
+        .doc(uid)
+        .snapshots()
+        .map((snapshot) => snapshot.exists);
   }
 
   Future<void> delete(String id) async {
+    final publicPost = FirebaseFirestore.instance
+        .collection('community_posts')
+        .doc(id);
+    final snapshot = await publicPost.get();
+    final imageId = snapshot.data()?['imageId'] as String?;
     final db = await AppDatabase.instance.database;
     await db.delete('posts', where: 'id = ?', whereArgs: [id]);
     await UserDataSync.instance.delete('posts', id);
+    await publicPost.delete();
+    if (imageId != null) {
+      await DriveService.instance.deleteSharedImage(imageId);
+    }
     await load();
   }
 }
